@@ -11,11 +11,15 @@
 
 ## What is CodeCome?
 
-[CodeCome](https://codecome.ai) is the harness I built to let an AI agent help me audit source code without losing the trail.
+[CodeCome](https://codecome.ai) is the harness built to let an AI agent help audit source code without losing the trail.
 
 It turns "I think there might be a bug here" into a structured Markdown finding, validates it inside a sandbox, escalates the ones that matter into working proof-of-concept exploits, and produces a report you can read, grep, and commit. It is not a scanner and not a pentest tool. Think of it as a **research methodology made executable**: the same six phases, the same artifact shapes, the same evidence rules — every time, for every target.
 
 The whole audit lives on disk as plain Markdown and YAML. No database, no RAG, no ticketing system, nothing magical. If you can read a directory, you can review a CodeCome audit.
+
+## This fork (CodeCome-Recommended)
+
+This repository is a recommended fork of [pruiz/CodeCome](https://github.com/pruiz/CodeCome). It keeps the same six-phase harness and workspace layout, and adds classification, dedup, provenance, export, and skill improvements used in day-to-day audits. See [Differences from upstream](#differences-from-upstream) for the full list.
 
 ## Screenshots
 
@@ -126,10 +130,17 @@ When you're ready:
     make check                      # sanity-check the workspace
     make phase-1                    # recon + sandbox bootstrap
     make phase-2                    # generate candidate findings
-    make phase-3                    # counter-analysis (dedup / reject)
+    make phase-3                    # counter-analysis (dedup / reject / NEEDS_VALIDATION)
     make phase-4 FINDING=CC-0001    # validate one finding
     make phase-5 FINDING=CC-0001    # build a PoC for a confirmed finding
     make phase-6                    # generate the report
+
+To line finding ids up with an internal tracker, pass the first id when Phase 1 starts. Later findings continue from that sequence instead of minting another `CC-0001`. The request is saved in `itemdb/notes/id-scheme.yml` and reused by `make findings-create` and `make next-id`.
+
+    make phase-1 ID_SCHEME=CC-0142
+    make phase-1 ID_SCHEME=INT-0007 ID_LEDGER=$HOME/.codecome/finding-ids.json
+
+Phase 1 also records git provenance of `src/` into `itemdb/source-version.yml` so Phase 6 reports stay tied to an exact revision (and warns when the checkout is missing, dirty, or behind its upstream). Re-run with `make source-version` any time.
 
 There are convenience targets too — `make validate-all`, `make exploit-all`, `make sweep` — but you almost never want to use them on a fresh project. Walk one finding through end-to-end first; you'll learn more from one CC-0001 than from twenty PENDING ones.
 
@@ -138,10 +149,10 @@ There are convenience targets too — `make validate-all`, `make exploit-all`, `
 Six phases. Each one is a `make` target. Each one writes to disk.
 
 1. **Recon (`make phase-1`)** — runs as three subphases: (1a) target profiling and CodeQL plan generation, (1b) sandbox bootstrap (Docker-based sandbox setup), and (1c) CodeQL-assisted reconnaissance using static analysis signals. Writes notes under `itemdb/notes/` including a file-risk-index informed by CodeQL findings.
-2. **Hypothesis (`make phase-2`)** — agent writes candidate findings under `itemdb/findings/PENDING/`. Each one points at specific code, sources, sinks, and a trust boundary.
-3. **Counter-analysis (`make phase-3`)** — a reviewer pass tries to disprove or deduplicate findings. Weak ones move to `REJECTED/`, repeats to `DUPLICATE/`.
+2. **Hypothesis (`make phase-2`)** — agent writes candidate findings under `itemdb/findings/PENDING/`. Each one points at specific code, sources, sinks, and a trust boundary, and carries a stable root-cause `fingerprint` used for deduplication.
+3. **Counter-analysis (`make phase-3`)** — a reviewer pass tries to disprove or deduplicate findings. Weak ones move to `REJECTED/`, repeats (matched by `fingerprint` first) to `DUPLICATE/`, and leads that hinge on facts outside the repo and sandbox (ingress policy, cloud config, production flags) to `NEEDS_VALIDATION/`.
 4. **Validation (`make phase-4 FINDING=CC-XXXX`)** — one finding at a time, in the sandbox. Build the target, write a small PoC, capture evidence, decide CONFIRMED or REJECTED.
-5. **Exploit (`make phase-5 FINDING=CC-XXXX`)** — for confirmed findings worth escalating, build a real PoC that shows concrete impact: code execution, data exfiltration, privilege escalation. Severity gets adjusted based on what you actually demonstrate.
+5. **Exploit (`make phase-5 FINDING=CC-XXXX`)** — for confirmed findings worth escalating, build a real PoC that shows concrete impact: code execution, data exfiltration, privilege escalation. Reclassify the capability outcome based on what you actually demonstrate.
 6. **Reporting (`make phase-6`)** — generate a Markdown report grouping exploited and confirmed findings with evidence references.
 
 The finding lifecycle:
@@ -152,6 +163,9 @@ stateDiagram-v2
     PENDING --> CONFIRMED : evidence captured
     PENDING --> REJECTED : disproved
     PENDING --> DUPLICATE : already filed
+    PENDING --> NEEDS_VALIDATION : blocked on external facts
+    NEEDS_VALIDATION --> PENDING : external fact supplied
+    NEEDS_VALIDATION --> REJECTED : disproved
     CONFIRMED --> EXPLOITED : impact demonstrated
     CONFIRMED --> [*] : not feasible to exploit
     EXPLOITED --> [*]
@@ -179,16 +193,16 @@ CodeCome integrates GitHub's [CodeQL](https://codeql.github.com/) as an optional
 
 If you want a one-click vulnerability scanner, this is not it. CodeCome is for people who want **the model to help them think**, not to replace the thinking.
 
-## Why I built it
+## Why it exists
 
-After watching too many chat sessions produce confident-sounding "potential SQL injection" claims with zero evidence, I wanted a workflow where:
+After too many chat sessions produced confident-sounding "potential SQL injection" claims with zero evidence, CodeCome was built so that:
 
 - every claim is a file on disk,
 - every file points at specific lines of code,
 - every finding either has evidence or gets rejected,
 - and the whole thing is reviewable by a human in an afternoon.
 
-CodeCome is the harness I wish I'd had the first time I tried to use an agent for vulnerability research.
+This fork keeps that contract and tightens classification, dedup, and provenance so audits stay comparable across targets and trackers.
 
 ## What a finding looks like
 
@@ -199,7 +213,16 @@ Here is what one of those Markdown files actually looks like — trimmed from a 
 id: "CC-0022"
 title: "SQL injection via unvalidated selectRole option in user.get JSON-RPC API"
 status: "EXPLOITED"
-severity: "CRITICAL"
+capability:
+  forbidden: true
+  disposition: live
+  exposure: internet
+  gate: any-account
+  cooperation: ambient
+  effect: read-sensitive
+  boundary: other-principal
+  scope: tenant
+  durability: once
 confidence: "CONFIRMED"
 category: "SQL Injection"
 cwe:
@@ -221,8 +244,8 @@ validation:
   evidence_dir: "itemdb/evidence/CC-0022"
 exploitation:
   status: "DEMONSTRATED"
-  severity_before: "HIGH"
-  severity_after: "CRITICAL"
+  capability_before: {}
+  capability_after: {}
   artifacts_dir: "itemdb/evidence/CC-0022/exploits"
 ---
 
@@ -254,6 +277,29 @@ returned inline. Evidence under `itemdb/evidence/CC-0022/`.
 
 That single file is the entire interface between the model and you: a hypothesis with enough detail to either disprove it, validate it, or hand it to a developer.
 
+### Capability class (not severity)
+
+This fork does **not** use Critical / High / Medium / Low or CVSS. Findings are classified by the forbidden outcome in `capability`:
+
+```yaml
+capability:
+  forbidden: true
+  disposition: live          # not-shipped | dormant | live
+  exposure: internet         # local | adjacent | internet | build
+  gate: any-account          # chained | privileged | any-account | none
+  cooperation: ambient       # aimed | ambient
+  effect: read-sensitive     # see effects below
+  boundary: other-principal  # self | service | other-principal | higher-principal | other-tenant | host
+  scope: tenant              # one-object | one-principal | tenant | cross-tenant | fleet
+  durability: once           # once | persists | reexecutes
+```
+
+Effects, from most power to least: `execute-on-host`, `execute-in-app`, `actuate`, `impersonate`, `bypass-control`, `write-security`, `read-secrets`, `destroy`, `deny`, `write-data`, `read-sensitive`, `read-public`, `none`.
+
+PENDING findings may leave enum fields empty. CONFIRMED and EXPLOITED findings require a fully populated capability block. Phase 5 may reclassify the outcome based on demonstrated impact. Full rules live in `AGENTS.md` and `.opencode/skills/finding-format/`.
+
+Every new finding also carries a stable root-cause `fingerprint` (`<class>:<path>#<symbol>[:<qualifier>]`) used for deduplication across Phase 2 / deep sweep / Phase 3.
+
 ## Workspace layout
 
     .
@@ -272,8 +318,9 @@ That single file is the entire interface between the model and you: a hypothesis
 
 `itemdb/` is the heart of an audit. Everything important lives there:
 
-- `itemdb/notes/` — reconnaissance notes (target profile, attack surface, build model, trust boundaries, …)
-- `itemdb/findings/PENDING|CONFIRMED|EXPLOITED|REJECTED|DUPLICATE/` — findings by status.
+- `itemdb/notes/` — reconnaissance notes (target profile, attack surface, build model, trust boundaries, …) plus `id-scheme.yml` when a custom finding-id sequence was requested
+- `itemdb/source-version.yml` — git provenance of the scanned `src/` tree
+- `itemdb/findings/PENDING|NEEDS_VALIDATION|CONFIRMED|EXPLOITED|REJECTED|DUPLICATE/` — findings by status.
 - `itemdb/evidence/<finding-id>/` — validation evidence and PoCs.
 - `itemdb/reports/` — generated reports.
 
@@ -305,12 +352,13 @@ Run phases through `make` targets — they handle readiness gates and agent sele
 ### Phase 1 — reconnaissance + sandbox bootstrap
 
     make phase-1
+    make phase-1 ID_SCHEME=CC-0142   # optional: first finding id for this audit
 
 Three subphases run in sequence:
 
-- **1a (profiling)** — target profiling and CodeQL plan generation. Writes notes under `itemdb/notes/` including `codeql-plan.yml`.
+- **1a (profiling)** — target profiling and CodeQL plan generation. Writes notes under `itemdb/notes/` including `codeql-plan.yml`. Also records the finding-id scheme (when `ID_SCHEME` is set) and source git provenance (`itemdb/source-version.yml`).
 - **1b (sandbox bootstrap)** — picks a curated baseline from `templates/sandboxes/<id>/`, applies it to `sandbox/` (with marker substitution), validates it, and writes `itemdb/notes/sandbox-plan.md` plus `sandbox/CODECOME-GENERATED.md`.
-- **1c (reconnaissance)** — CodeQL-assisted detailed reconnaissance using static analysis signals, producing the `file-risk-index.yml` and other recon notes.
+- **1c (reconnaissance)** — CodeQL-assisted detailed reconnaissance using static analysis signals, producing the `file-risk-index.yml` and other recon notes. Selects domain companion skills into `suggested_skills` for Phase 2.
 
 CodeQL runs after sandbox bootstrap (1b) and before reconnaissance (1c), so it can build and analyze the target inside the sandbox.
 
@@ -345,7 +393,7 @@ See `docs/sandbox.md` for the full bootstrap workflow.
 
     make phase-2
 
-Creates candidate findings under `itemdb/findings/PENDING/`. Gated by the sandbox: blocks if `sandbox/` is missing or if the most recent validation failed. Override with `CODECOME_ALLOW_NO_SANDBOX=1`.
+Creates candidate findings under `itemdb/findings/PENDING/`. Each finding must carry a root-cause `fingerprint` and a `capability` skeleton (enums may be empty until confirmed). Gated by the sandbox: blocks if `sandbox/` is missing or if the most recent validation failed. Override with `CODECOME_ALLOW_NO_SANDBOX=1`.
 
 #### Deep sweep (optional)
 
@@ -360,19 +408,22 @@ When to use it:
 
 Trade-off: token cost scales linearly with the number of files swept (one full agent session per file). Sweep on 10 high-risk files costs roughly as many tokens as 10 Phase 2 runs. It produces overlapping findings that Phase 3 has to deduplicate. Always preview first with `--dry-run`.
 
-How it works: the sweep runner reads `itemdb/notes/file-risk-index.yml` (written by Phase 1), selects all files at score 4 or above (or the files matched by `FILE=`/`FILES=`), writes one prompt per file under `tmp/file-sweep-prompts/` (using `prompts/phase-2-sweep.md`), then invokes the `auditor` agent once per file in sequence. Each sweep run writes a Phase 2 summary at `runs/phase-2-summary-sweep-<slug>-YYYY-MM-DD-HHMMSS.md`.
+How it works: run `make scan` first when you want a free matcher pass. It writes `itemdb/notes/candidates.yml`. `make sweep` then selects those hits, plus files from a usable CodeQL run, and skips test paths unless `INCLUDE_TESTS=1`. If `candidates.yml` is absent, the sweep still selects score 4+ files from `itemdb/notes/file-risk-index.yml`. `FROM_INDEX=1` forces the index even when candidates exist. Explicit `FILE=` / `FILES=` always wins. The runner writes one prompt per file under `tmp/file-sweep-prompts/` (using `prompts/phase-2-sweep.md`) and invokes the `auditor` agent once per file. Each sweep run writes a Phase 2 summary at `runs/phase-2-summary-sweep-<slug>-YYYY-MM-DD-HHMMSS.md`.
 
-    make list-risk-files                           # preview which files would be swept
+    make scan                                      # matcher hits only; no model call
+    make list-risk-files                           # preview the risk index
     python tools/run-sweep.py --dry-run            # show selected files and prompts, no agent calls
-    make sweep                                     # sweep all files at score 4+
+    make sweep                                     # matcher hits, or score 4+ when no candidates file
+    make sweep FROM_INDEX=1                        # force the risk index
     make sweep FILE="src/**/*.cs"                  # sweep files matching a single glob pattern
     make sweep FILES="src/a.py,src/**/*.cs"        # sweep files matching multiple patterns
     make sweep FILES="src/**/*.py" EXCLUDE="src/vendor/**"  # exclude patterns
-    make sweep RESET=1                             # clear progress and restart fresh
+    make sweep DIFF=origin/main                    # only paths changed versus that ref
+    make sweep RESET=1                             # sweep again; append to file records
 
-Sweep tracking uses `tmp/sweep-state.txt` to record completed files. On re-run, already-scanned files are skipped, so you can safely interrupt and resume. Use `RESET=1` (or `RESTART=1`) to clear the state and sweep everything from scratch. After all selected files complete, the runner invokes a final aggregate sweep summary using `prompts/phase-2-sweep-summary.md` that consolidates findings, open questions, and re-run hints from all per-file summaries into `runs/sweep-summary-YYYY-MM-DD-HHMMSS.md`.
+A finished file is recorded under `itemdb/files/<path>.yml`. Resume skips a file whose latest record hashes the current bytes. `RESET=1` appends a new record instead of deleting history. `tmp/sweep-state.txt` is still written so an older interrupted run can resume. `audit.budget.max_files` and `audit.budget.max_wall_clock_seconds` in `codecome.yml` stop the sweep between files (`0` means unlimited). Override one run with `MAX_FILES=` or `MAX_SECONDS=`.
 
-Sweep findings overlap with Phase 2 output by design. Phase 3 deduplicates on semantic frontmatter fields (`sources`, `sinks`, `entry_points`, `trust_boundary`, `target_area`), so overlaps are merged gracefully.
+Sweep findings overlap with Phase 2 output by design. The sweep prompt asks the model to update an existing fingerprint instead of minting another id. Phase 3 still deduplicates on `fingerprint` first, then semantic frontmatter fields.
 
 See `docs/file-risk-sweeps.md` for the full reference.
 
@@ -380,13 +431,15 @@ See `docs/file-risk-sweeps.md` for the full reference.
 
     make phase-3
 
-Reviews candidate findings. Moves weak findings to `itemdb/findings/REJECTED/` and repeats to `itemdb/findings/DUPLICATE/`.
+Reviews candidate findings. Moves weak findings to `itemdb/findings/REJECTED/`, repeats (matched by `fingerprint` first, then semantic fields) to `itemdb/findings/DUPLICATE/`, and source-grounded leads blocked on facts outside the repo and sandbox to `itemdb/findings/NEEDS_VALIDATION/`. A finding that stays pending gets `capability.disposition`: `live`, `dormant`, or `not-shipped`. After the review, the harness refreshes `itemdb/notes/learnings.md`.
+
+When two or more findings are confirmed, `make chain` files one `PENDING` hypothesis with `gate: chained`. The member list is not a demonstrated chain. Phase 4 and Phase 5 still have to show that one finding's effect depends on another.
 
 ### Phase 4 — validation
 
     make phase-4 FINDING=CC-0001
 
-One finding at a time. Stores evidence under `itemdb/evidence/<finding-id>/` and moves findings to `CONFIRMED/` or `REJECTED/`.
+One finding at a time. Stores evidence under `itemdb/evidence/<finding-id>/` and moves findings to `CONFIRMED/` or `REJECTED/`. A finding in `NEEDS_VALIDATION` can be resumed with the same command once the external fact is available. After confirmation, the validator reruns a runnable proof from the evidence directory without using the finding's hypothesis. A static-only confirmation records that the rerun does not apply.
 
 To run validation across all PENDING findings:
 
@@ -396,7 +449,7 @@ To run validation across all PENDING findings:
 
     make phase-5 FINDING=CC-0001
 
-Develops a working PoC for one confirmed finding. Artifacts go under `itemdb/evidence/<finding-id>/exploits/`. The exploiter may adjust severity based on demonstrated impact, and may move findings to `EXPLOITED/`.
+Develops a working PoC for one confirmed finding. Artifacts go under `itemdb/evidence/<finding-id>/exploits/`. The exploiter may reclassify the capability outcome based on demonstrated impact, and may move findings to `EXPLOITED/`.
 
 For all confirmed findings that aren't already marked as not-feasible:
 
@@ -411,6 +464,15 @@ A lightweight local report (no agent involved) is also available:
     make report
 
 The default report path is `itemdb/reports/report.md`.
+
+To publish the report (or findings) to Confluence Cloud / Server, set the
+`CONFLUENCE_*` environment variables and run:
+
+    make confluence-export                 # publishes itemdb/reports/report.md
+    make confluence-export-findings        # CONFIRMED + EXPLOITED findings
+    make confluence-export DRY_RUN=1       # preview titles, no network
+
+See [docs/confluence-export.md](docs/confluence-export.md) for auth setup and options.
 
 ## Customizing phase prompts
 
@@ -449,6 +511,9 @@ All three can be combined in a single invocation.
     make hints                                 # print open questions and re-run hints from run summaries
     make index                                 # regenerate finding index
     make report                                # regenerate report
+    make source-version                        # record src/ git provenance into itemdb/source-version.yml
+    make confluence-export                     # publish report.md to Confluence
+    make confluence-export-findings            # publish CONFIRMED/EXPLOITED findings
     make list-risk-files                       # top-scoring risky files from index
     make itemdb-reset                          # reset local audit artifacts
     make sandbox-check                         # sandbox sanity
@@ -627,7 +692,7 @@ The validator and exploiter may freely experiment inside `sandbox/`, but should 
 
 ### The core is target-agnostic
 
-CodeCome adapts to whatever sits under `src/`. Target-specific behavior lives in skills, adapters, notes, or config — not in the core workflow.
+CodeCome adapts to whatever sits under `src/`. Target-specific behavior lives in skills, adapters, notes, or config — not in the core workflow. Domain companion skills (`web-protocol-auth`, `core-attack-classes`, `memory-safety-binary`, `data-isolation-lifecycle`, `resource-exhaustion`, `protocols-messaging-security`, `supply-chain-security`, `cloud-deployment-security`, `client-side-security`, `desktop-mobile-ipc`, `ai-llm-security`) add vulnerability-class checklists on top of the target-type skills; reconnaissance selects the relevant ones. Those eleven checklists are copied from Cloudflare's security-audit skill. See [Credits](#credits).
 
 ## Model selection and rerunning phases
 
@@ -703,11 +768,14 @@ This is early-stage software. Honestly:
 **What works well today:**
 
 - Markdown findings with structured YAML frontmatter — stable format, no surprise schema changes.
+- Capability classification (forbidden outcome) instead of severity/CVSS.
 - File-based item database — no DB, no RAG, easy to grep, easy to commit.
+- `fingerprint` dedup and `NEEDS_VALIDATION` for leads blocked on external facts.
 - Per-phase make targets with readiness gates.
 - Docker-based sandbox bootstrap for common stacks (Python, C/C++, .NET, PHP, IaC, …).
 - Styled wrapper output with per-tool renderers.
 - Per-finding evidence directories and an exploit subdirectory layout for Phase 5.
+- Optional Confluence export for reports and confirmed/exploited findings.
 
 **What's still rough or missing:**
 
@@ -720,21 +788,40 @@ This is early-stage software. Honestly:
 
 Patches, issues, and feedback all welcome.
 
+## Differences from upstream
+
+Relative to [pruiz/CodeCome](https://github.com/pruiz/CodeCome) (`upstream/master`), this fork adds:
+
+| Area | Upstream | This fork |
+|------|----------|-----------|
+| Finding impact class | `severity` (Critical/High/…) | `capability` forbidden-outcome taxonomy; Phase 5 reclassifies on demonstrated impact |
+| Dedup | Semantic frontmatter fields in Phase 3 | Stable root-cause `fingerprint` first, then semantic fields |
+| Blocked leads | Stay `PENDING` or get rejected | `NEEDS_VALIDATION` with blockers / local or owner check; Phase 4 can resume |
+| Finding ids | Always mint from `CC-0001` | `ID_SCHEME` / optional shared `ID_LEDGER` recorded at Phase 1 (`itemdb/notes/id-scheme.yml`) |
+| Source provenance | Not recorded | `itemdb/source-version.yml` via Phase 1 / `make source-version` |
+| Domain skills | Target-type skills only | Eleven checklists copied from Cloudflare's security-audit skill, selected from Phase 1 trust boundaries. See [Credits](#credits) |
+| Report publish | Local Markdown only | `make confluence-export` / `make confluence-export-findings` (see [`docs/confluence-export.md`](docs/confluence-export.md)) |
+
+Core workflow, sandbox bootstrap, CodeQL integration, deep sweep, and the OpenCode wrapper remain aligned with upstream. Prefer contributing harness fixes upstream when they are not specific to these extensions.
+
 ## Documentation
 
 | Doc | What's in it |
 |-----|--------------|
 | [`docs/target-setup.md`](docs/target-setup.md) | Supported target layouts: copied source trees, submodules, archives, benchmark corpora |
-| [`docs/workflow.md`](docs/workflow.md) | Full phase-by-phase workflow reference |
+| [`docs/workflow.md`](docs/workflow.md) | Full phase-by-phase workflow reference (including id scheme, fingerprints, NEEDS_VALIDATION) |
 | [`docs/sandbox.md`](docs/sandbox.md) | Sandbox usage, boundaries, evidence capture, validation environment notes |
 | [`docs/file-risk-sweeps.md`](docs/file-risk-sweeps.md) | File risk index format and deep sweep reference |
+| [`docs/confluence-export.md`](docs/confluence-export.md) | Confluence Cloud/Server export auth and options |
 | [`docs/development.md`](docs/development.md) | Repository conventions, helper tools, contributor workflow |
 
 ## Contributing
 
-Issues, ideas, and pull requests are welcome — see [`CONTRIBUTING.md`](CONTRIBUTING.md). If something feels rough, that's probably because it is; please tell me about it.
+Issues, ideas, and pull requests are welcome — see [`CONTRIBUTING.md`](CONTRIBUTING.md). If something feels rough, that's probably because it is; please open an issue.
 
 ## Authors
+
+Upstream CodeCome:
 
 - **Pablo Ruiz García** — Project Lead  
   Architecture, engineering, implementation, and the person who turns vague ideas into working code.
@@ -742,9 +829,41 @@ Issues, ideas, and pull requests are welcome — see [`CONTRIBUTING.md`](CONTRIB
 - **Alejandro Ramos** — Product Lead  
   Product direction, use cases, requirements, and official provider of impossible requests that somehow keep becoming roadmap items.
 
+This fork (`CodeCome-Recommended`) is maintained by [discernible-io](https://github.com/discernible-io). Prefer sending harness fixes that are not fork-specific to [pruiz/CodeCome](https://github.com/pruiz/CodeCome).
+
 ## Contributors
 
 Contributions are welcome. Pull requests are expected, encouraged, and appreciated.
+
+## Credits
+
+### Copied from
+
+The hunting checklists in the eleven domain companion skills are copied from [Cloudflare's security-audit skill](https://github.com/cloudflare/security-audit-skill/tree/c1c8a8c1471069fb0e188eeaff69b8e8db6564a8/skills/security-audit) at `c1c8a8c1471069fb0e188eeaff69b8e8db6564a8`. Copyright (c) 2025-2026 Cloudflare, Inc., under the MIT License. The checklist text is unchanged. Each skill adds a CodeCome mapping section and rewrites cross-file links. The license text is in `third_party/cloudflare-security-audit-skill/LICENSE`, and `NOTICE` lists the same files.
+
+| Skill in this tree | Cloudflare file |
+|---|---|
+| `ai-llm-security` | `AI-AND-LLM.md` |
+| `client-side-security` | `CLIENT-SIDE.md` |
+| `cloud-deployment-security` | `CLOUD-AND-DEPLOYMENT.md` |
+| `core-attack-classes` | `ATTACK-CLASSES.md` |
+| `data-isolation-lifecycle` | `DATA-ISOLATION-AND-LIFECYCLE.md` |
+| `desktop-mobile-ipc` | `DESKTOP-MOBILE-AND-LOCAL-IPC.md` |
+| `memory-safety-binary` | `MEMORY-SAFETY-AND-BINARY.md` |
+| `protocols-messaging-security` | `PROTOCOLS-RPC-AND-MESSAGING.md` |
+| `resource-exhaustion` | `RESOURCE-EXHAUSTION-AND-AVAILABILITY.md` |
+| `supply-chain-security` | `SUPPLY-CHAIN-AND-RELEASE.md` |
+| `web-protocol-auth` | `WEB-PROTOCOL-AND-AUTH.md` |
+
+Commit `27c95d6` added these files and the `NOTICE` entry. The README license section did not mention them until this credit.
+
+### Inspired by
+
+No source from these harnesses is copied into this repository. The six-phase workflow, capability taxonomy, fingerprints, and `NEEDS_VALIDATION` come from upstream CodeCome and this fork. The implementations below follow ideas from a November 2026 comparison. Matcher patterns and highlight lines in `tools/matchers.py` are original.
+
+- [vercel-labs/deepsec](https://github.com/vercel-labs/deepsec) — `make scan` writes matcher hits before a sweep, `itemdb/files/` keeps append-only per-file history, and `make sweep DIFF=<ref>` limits the pass to a diff.
+- [google/mantis](https://github.com/google/mantis) — Phase 3 sets `capability.disposition` for production viability, `make chain` files a chain hypothesis, and `make learnings` keeps decided fingerprints for the next pass.
+- [anthropics/defending-code-reference-harness](https://github.com/anthropics/defending-code-reference-harness) — Phase 4 reruns a runnable proof from the evidence directory without using the finding's hypothesis.
 
 ## License
 
@@ -755,8 +874,11 @@ CodeCome is dual-licensed under your choice of:
 
 SPDX expression: `GPL-3.0-or-later OR AGPL-3.0-or-later`.
 
-The files under `templates/sandboxes/` are an exception: they are licensed under the **MIT License** so they can be copied into user workspaces without imposing copyleft obligations on those user projects.
+Two MIT exceptions sit beside that dual license:
 
-See `LICENSE`, `AGPL-LICENSE`, `templates/sandboxes/LICENSE`, and `NOTICE`. Contributions are accepted under the terms described in `CONTRIBUTING.md`.
+- `templates/sandboxes/` is MIT so those seeds can be copied into user workspaces without imposing copyleft on those projects. Text: `templates/sandboxes/LICENSE`.
+- The eleven Cloudflare skills listed under [Credits](#credits) stay MIT. Text: `third_party/cloudflare-security-audit-skill/LICENSE`.
+
+See `LICENSE`, `AGPL-LICENSE`, and `NOTICE`. Contributions are accepted under the terms described in `CONTRIBUTING.md`.
 
 Copyright (C) 2025-2026 Pablo Ruiz García <pablo.ruiz@gmail.com>.
