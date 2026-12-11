@@ -88,7 +88,7 @@ def run_harness(parser: argparse.ArgumentParser, args: argparse.Namespace) -> in
     _chat_debug("run_harness: creating session")
     try:
         session_id = create_chat_session(
-            server_info.base_url, args.agent, model, server_info.password, str(ROOT),
+            server_info.base_url, args.agent, model, server_info.password, str(ROOT), variant=variant,
         )
         _chat_debug(f"run_harness: session created id={session_id}")
     except Exception as exc:

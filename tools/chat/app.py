@@ -481,6 +481,7 @@ try:
 
             # Construct the chat event loop.
             from events.chat_loop import ChatEventLoop
+            from codecome.config import ROOT
 
             _chat_debug("on_mount: creating ChatEventLoop")
             self.chat_loop = ChatEventLoop(
@@ -488,7 +489,7 @@ try:
                 session_id=self.session_id,
                 console=self.console_proxy,
                 auth_token=self.server_info.password,
-                workspace_dir=str(Path(__file__).resolve().parents[2]),
+                workspace_dir=str(ROOT),
                 debug=_chat_debug if self.args and self.args.debug else None,
             )
             self.chat_loop.set_raw_event_recorder(self.event_recorder.record)

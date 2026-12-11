@@ -4,7 +4,7 @@
 """
 Server-Sent Events (SSE) client for opencode serve.
 
-Consumes the global /event stream, parses data: lines,
+Consumes the native /api/event stream, parses data: lines,
 reconnects on drops with exponential backoff,
 and monitors heartbeats.
 """
@@ -16,6 +16,7 @@ import os
 import socket
 import sys
 import time
+import threading
 import urllib.request
 from typing import Any, Callable, Iterator
 
@@ -56,7 +57,7 @@ def _sse_read_tick() -> float:
 import base64
 
 def _build_sse_request(base_url: str, auth_token: str | None = None, workspace_dir: str | None = None) -> urllib.request.Request:
-    """Return a GET /event request with SSE headers."""
+    """Return a GET /api/event request with SSE headers."""
     headers = {
         "Accept": "text/event-stream",
         "Cache-Control": "no-cache",
@@ -68,7 +69,7 @@ def _build_sse_request(base_url: str, auth_token: str | None = None, workspace_d
         headers["x-opencode-directory"] = workspace_dir
 
     return urllib.request.Request(
-        f"{base_url}/event",
+        f"{base_url}/api/event",
         headers=headers,
         method="GET",
     )
@@ -111,6 +112,8 @@ class SseClient:
         self._heartbeats_seen = False
         self._reconnect_count = 0
         self._first_connection_done = False
+        self._response: Any = None
+        self._stop_event = threading.Event()
 
     def events(self) -> Iterator[dict]:
         """ Yield parsed SSE event JSON dicts.
@@ -135,8 +138,8 @@ class SseClient:
                         # to regain control on a silent-but-open stream (the
                         # opencode runtime can block and stop emitting events,
                         # including heartbeats). Let the caller decide whether to
-                        # stop (e.g. stall watchdog) without treating it as an
-                        # error or a reconnect.
+                        # stop (e.g. stall watchdog). If it continues, the
+                        # timed-out buffered reader is closed and reconnected.
                         if self.should_continue is not None and not self._should_continue_safe():
                             self.stop()
                             return
@@ -170,6 +173,9 @@ class SseClient:
     def stop(self) -> None:
         """ Signal the generator to exit after the next event. """
         self._stopped = True
+        self._stop_event.set()
+        # Socket reads are bounded by the read tick; avoid closing HTTPResponse
+        # concurrently with readline (which can block acquiring its buffer lock).
 
     # ------------------------------------------------------------------
     # Internal
@@ -235,6 +241,12 @@ class SseClient:
         except urllib.error.URLError as exc:
             raise SseClientError(f"Connection failed: {exc.reason}") from exc
 
+        headers = getattr(resp, "headers", None)
+        if headers is not None and "text/event-stream" not in headers.get("Content-Type", ""):
+            resp.close()
+            raise SseClientError("Expected text/event-stream from /api/event; server returned a non-SSE response")
+        self._response = resp
+
         # Force a bounded per-read socket timeout so a silent stream surfaces as
         # periodic socket.timeout ticks instead of blocking forever.
         tick = _sse_read_tick()
@@ -249,9 +261,13 @@ class SseClient:
                 try:
                     byte_line = resp.readline()
                 except (socket.timeout, TimeoutError):
-                    # No data within the tick window → emit an inactivity tick.
+                    # Buffered socket.makefile readers are poisoned after a
+                    # timeout: a subsequent readline raises 'cannot read from
+                    # timed out object'. Give the watchdog its inactivity tick,
+                    # then close this reader and reconnect/reconcile instead of
+                    # attempting to reuse it (partial frames may have been lost).
                     yield None
-                    continue
+                    raise SseClientError("SSE read timed out; reconnect required")
                 except (urllib.error.URLError, ConnectionError, OSError) as exc:
                     raise SseClientError(f"SSE read error: {exc}") from exc
 
@@ -315,8 +331,14 @@ class SseClient:
         if not data_parts:
             return None
         payload = "\n".join(data_parts)
+        if any(line.startswith("event:") and line[6:].strip() == "effect/http-api/stream/failure" for line in lines):
+            raise SseClientError(f"Native SSE stream failure: {payload}")
         try:
-            return json.loads(payload)
+            value = json.loads(payload)
+            # V2EventEncoded is itself a JSON-encoded string on some transports.
+            if isinstance(value, str):
+                value = json.loads(value)
+            return value if isinstance(value, dict) else None
         except json.JSONDecodeError:
             return None
 
@@ -326,4 +348,4 @@ class SseClient:
             _BACKOFF_INITIAL_S * (_BACKOFF_MULTIPLIER ** (self._reconnect_count - 1)),
             _BACKOFF_MAX_S,
         )
-        time.sleep(delay)
+        self._stop_event.wait(delay)

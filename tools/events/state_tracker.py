@@ -15,6 +15,8 @@ import os
 from collections import deque
 from typing import Any
 
+from events.v2 import V2Adapter
+
 
 def _loop_detection_params() -> tuple[int, float, int, int]:
     """Return (min_deltas, window, ratio_threshold, streak) for loop detection.
@@ -60,6 +62,7 @@ class StateTracker:
     """ Accumulate deltas, track part versions, detect finalized parts. """
 
     def __init__(self) -> None:
+        self.v2 = V2Adapter()
         # Map partID -> accumulated text buffer.
         self._delta_buffers: dict[str, str] = {}
         # Set of partIDs we have already "finalized" (yielded as updated).
@@ -88,6 +91,8 @@ class StateTracker:
         (e.g. text part with time.end, tool part with status completed,
         step-start, step-finish).
         """
+        if isinstance(event.get("data"), dict):
+            return self.v2.adapt(event)
         event_type = event.get("type", "")
         if event_type == "message.part.delta":
             finalized = self._handle_delta(event)
@@ -209,7 +214,7 @@ class StateTracker:
         part = props.get("part", {})
         part_id = part.get("id")
 
-        if part_id and part_id in self._delta_buffers:
+        if part_id and part_id in self._delta_buffers and "text" not in part:
             part["text"] = self._delta_buffers.get(part_id, "")
 
         # Build the finalized event.

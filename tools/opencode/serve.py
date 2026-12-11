@@ -37,7 +37,7 @@ from typing import Any, Callable, Optional
 
 ROOT = Path(__file__).resolve().parents[2]
 
-# How long to poll /global/health before giving up.
+# How long to poll the V2 /api/info readiness endpoint before giving up.
 _HEALTH_TIMEOUT_S = 20.0
 # Delay between health poll attempts.
 _HEALTH_INTERVAL_S = 0.3
@@ -86,10 +86,24 @@ def _try_fetch_json(url: str, timeout: float, auth_token: str | None = None) -> 
             encoded = base64.b64encode(f"opencode:{auth_token}".encode("utf-8")).decode("utf-8")
             headers["Authorization"] = f"Basic {encoded}"
         req = urllib.request.Request(url, headers=headers, method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        # This probes our locally spawned server, never an environment proxy.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except Exception:  # noqa: BLE001
         return None
+
+
+def _is_v2_server_info(data: Any) -> bool:
+    """Recognize V2's server identity, never the HTML SPA or a V1 health reply."""
+    return (
+        isinstance(data, dict)
+        and isinstance(data.get("version"), str)
+        and data["version"].startswith("2.")
+        and isinstance(data.get("pid"), int)
+        and not isinstance(data["pid"], bool)
+        and data["pid"] > 0
+    )
 
 
 def _post_json(base_url: str, path: str, payload: dict) -> dict:
@@ -128,7 +142,7 @@ def make_liveness_check(runner: "ServerRunner") -> "Callable[[], bool]":
     """Return a callable reporting whether *runner*'s server process is alive.
 
     The returned check consults the OS child-process handle, which is the
-    authoritative liveness signal. HTTP probes (/session/status, /global/health)
+    authoritative liveness signal. HTTP probes (/api/session/active, /api/info)
     can block and time out while the process is perfectly alive during a long
     busy turn, so they must not be used to declare server death.
     """
@@ -173,13 +187,15 @@ class ServerRunner:
         password = secrets.token_hex(16)
         log_path = _build_log_path()
         env = dict(os.environ)
+        env["OPENCODE_PASSWORD"] = password
         env["OPENCODE_SERVER_PASSWORD"] = password
         env["OPENCODE_ENABLE_EXA"] = "1"
 
         cmd = [
             "opencode", "serve",
             "--hostname", hostname,
-            "--log-level", log_level,
+            # OpenCode's CLI accepts lowercase levels, including legacy uppercase input.
+            "--log-level", log_level.lower(),
         ]
 
         last_err: Optional[Exception] = None
@@ -191,15 +207,15 @@ class ServerRunner:
             attempt_cmd = cmd + ["--port", str(actual_port)]
 
             try:
-                log_file = log_path.open("a")
-                proc = subprocess.Popen(
-                    attempt_cmd,
-                    stdout=log_file,
-                    stderr=subprocess.STDOUT,
-                    cwd=cwd or ROOT,
-                    env=env,
-                    start_new_session=True,
-                )
+                with log_path.open("a") as log_file:
+                    proc = subprocess.Popen(
+                        attempt_cmd,
+                        stdout=log_file,
+                        stderr=subprocess.STDOUT,
+                        cwd=cwd or ROOT,
+                        env=env,
+                        start_new_session=True,
+                    )
             except FileNotFoundError:
                 raise ServerRunnerError(
                     "opencode command not found. Is OpenCode installed and in PATH?"
@@ -210,34 +226,45 @@ class ServerRunner:
                 ) from exc
 
             base_url = f"http://{hostname}:{actual_port}"
-            health_url = f"{base_url}/global/health"
+            health_url = f"{base_url}/api/info"
             deadline = time.time() + _HEALTH_TIMEOUT_S
 
             health_ok = False
 
-            while time.time() < deadline:
-                if proc.poll() is not None:
-                    last_err = ServerRunnerError(f"opencode serve exited early (exit code {proc.returncode}).")
-                    break
-                data = _try_fetch_json(health_url, timeout=2.0, auth_token=password)
-                if data and data.get("healthy") is True:
-                    health_ok = True
-                    break
-                time.sleep(_HEALTH_INTERVAL_S)
+            try:
+                while time.time() < deadline:
+                    if proc.poll() is not None:
+                        last_err = ServerRunnerError(f"opencode serve exited early (exit code {proc.returncode}).")
+                        break
+                    data = _try_fetch_json(health_url, timeout=2.0, auth_token=password)
+                    if _is_v2_server_info(data):
+                        health_ok = True
+                        break
+                    time.sleep(_HEALTH_INTERVAL_S)
 
-            if health_ok:
-                self._info = ServerInfo(
-                    proc=proc,
-                    pid=proc.pid,
-                    base_url=base_url,
-                    port=actual_port,
-                    log_path=log_path,
-                    password=password,
-                )
-                self._start_exit_monitor(proc, log_path)
-                return self._info
+                if health_ok:
+                    self._info = ServerInfo(
+                        proc=proc,
+                        pid=proc.pid,
+                        base_url=base_url,
+                        port=actual_port,
+                        log_path=log_path,
+                        password=password,
+                    )
+                    self._start_exit_monitor(proc, log_path)
+                    return self._info
+            except BaseException:
+                # Ownership starts at spawn, including Ctrl-C before readiness.
+                self._info = None
+                self._kill(proc)
+                raise
 
             # If we reach here, this attempt failed. Kill and retry.
+            if proc.poll() is None:
+                last_err = ServerRunnerError(
+                    f"Readiness probe {health_url} did not return a valid OpenCode V2 "
+                    "server identity (JSON version and pid); check API compatibility and authentication."
+                )
             self._kill(proc)
 
         log_tail = ""
@@ -283,19 +310,26 @@ class ServerRunner:
     def _kill(proc: subprocess.Popen[Any]) -> None:
         """Send SIGTERM to the process group, wait, then SIGKILL if still alive."""
         try:
-            if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                except (ProcessLookupError, PermissionError):
+            # Popen uses start_new_session=True: this is our own process group.
+            # Descendants can survive a parent exit, so signal even a reaped parent.
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                if proc.poll() is None:
                     proc.terminate()
+            try:
+                proc.wait(timeout=_GRACEFUL_SHUTDOWN_S)
+            except subprocess.TimeoutExpired:
                 try:
-                    proc.wait(timeout=_GRACEFUL_SHUTDOWN_S)
-                except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError):
-                        proc.kill()
-                    proc.wait()
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    proc.kill()
+                proc.wait()
+            # Kill remaining descendants after the parent has terminated.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
         except ProcessLookupError:
             pass
 

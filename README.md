@@ -93,7 +93,7 @@ A recorded run is also planned:
 
 CodeCome runs on top of [OpenCode](https://opencode.ai), an open-source AI coding agent.
 
-1. **Install OpenCode** — follow the [installation guide](https://opencode.ai/docs/#install).
+1. **Install OpenCode V2** — the tested baseline is **v2.5.1**. Follow the [installation guide](https://opencode.ai/docs/) and verify `opencode --version`. V1 is not supported by this integration; newer V2 versions require revalidation.
 2. **Configure a provider** — connect at least one LLM provider with an API key. See [provider setup](https://opencode.ai/docs/#configure).
 3. **Python 3.10+** — needed for workspace tooling (`make venv` creates a local virtualenv).
 4. **GNU Make** — drives the workflow.
@@ -561,7 +561,7 @@ The wrapper resolves the effective model in this order:
 1. `OPENCODE_ARGS` (`--model …` / `--variant …`)
 2. env (`CODECOME_MODEL`, `CODECOME_MODEL_VARIANT`)
 3. `codecome.yml` (`agents.<name>.model` / `.variant`)
-4. the model used in your most recent OpenCode session for this project (best-effort, read from OpenCode's local DB)
+4. the native OpenCode agent/default model for this workspace (best-effort, read through the public V2 API without running an LLM or querying private database tables)
 5. unknown
 
 The chosen value is shown in the phase header banner along with its source.
@@ -579,7 +579,7 @@ Print the full resolution table for any agent without launching a phase:
     make show-model
     make show-model AGENT=auditor
 
-The wrapper currently targets OpenCode 1.14.39 or newer.
+The wrapper targets the **OpenCode V2 server API**, tested with **v2.5.1**. It uses `/api/info` for readiness, session-scoped V2 control endpoints, and native `/api/event` SSE events. Prompt acceptance is distinct from execution completion. See [V2 migration and verification](docs/opencode-v2.md) for the contract changes, tests, and limitations.
 
 ### Manual invocation
 

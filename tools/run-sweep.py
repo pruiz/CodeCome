@@ -215,10 +215,14 @@ def run_sweep_summary(files: list[str], per_file_summaries: list[str]) -> int:
 
     prompt = prompt_path.read_text(encoding="utf-8")
     command = ["opencode", "run", "--agent", "auditor"]
+    if rc.variant and not rc.model:
+        print(C.fail("Cannot select a V2 variant without a resolved provider/model."), file=sys.stderr)
+        return 1
     if rc.model:
-        command.extend(["--model", rc.model])
-    if rc.variant:
-        command.extend(["--variant", rc.variant])
+        selection = rc.model
+        if rc.variant:
+            selection = selection.partition("#")[0] + "#" + rc.variant
+        command.extend(["--model", selection])
     if rc.thinking_on:
         command.append("--thinking")
     command.append(prompt)

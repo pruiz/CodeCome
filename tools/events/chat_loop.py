@@ -92,33 +92,38 @@ class ChatEventLoop(BaseEventLoop):
         """POST a new user prompt to the active session."""
         if self.debug:
             self.debug(f"send_prompt: posting prompt len={len(text)}")
-        payload: dict[str, Any] = {
-            "parts": [{"type": "text", "text": text}],
-        }
+        self.wait_until_ready()
+        if self._consumer_thread is not None and not self._consumer_thread.is_alive():
+            raise RuntimeError("Chat SSE consumer is no longer running")
+        selections: list[tuple[str, dict[str, Any]]] = []
         if agent:
-            payload["agent"] = agent
-        if model and "/" in model:
+            selections.append(("agent", {"agent": agent}))
+        if model:
+            if "/" not in model:
+                raise ValueError("OpenCode V2 model must be provider/model")
             provider_id, model_id = model.split("/", 1)
-            payload["model"] = {"providerID": provider_id, "modelID": model_id}
-        if variant:
-            payload["variant"] = variant
-
-        url = f"{self.base_url}/session/{self.session_id}/prompt_async"
-        data = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            url, data=data, headers=self._get_headers(), method="POST",
-        )
+            ref = {"providerID": provider_id, "id": model_id}
+            if variant:
+                ref["variant"] = variant
+            selections.append(("model", {"model": ref}))
+        selections.append(("prompt", {"text": text}))
+        self.mark_prompt_pending()
         try:
-            with urllib.request.urlopen(req, timeout=300) as resp:
-                resp.read()
+            for endpoint, payload in selections:
+                url = f"{self.base_url}/api/session/{self.session_id}/{endpoint}"
+                req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"),
+                                             headers=self._get_headers(), method="POST")
+                with urllib.request.urlopen(req, timeout=30.0) as resp:
+                    body = resp.read()
+                if endpoint == "prompt":
+                    ack = json.loads(body)
+                    if not isinstance(ack, dict) or not isinstance(ack.get("data"), dict):
+                        raise ValueError("Invalid V2 prompt acknowledgement")
             if self.debug:
-                self.debug("send_prompt: HTTP POST completed")
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")
-            msg = f"HTTP {exc.code}: {body}"
-            if self.debug:
-                self.debug(f"send_prompt: HTTP error: {msg}")
-            self._state_queue.put((ChatState.ERROR, msg))
+                self.debug("send_prompt: inbox acknowledged (execution still pending)")
+        except Exception as exc:
+            self._state_queue.put((ChatState.ERROR, str(exc)))
+            raise
 
     def get_state(self, timeout: float | None = None) -> tuple[str, Any | None]:
         """Block until the consumer signals a state change."""
@@ -162,9 +167,11 @@ class ChatEventLoop(BaseEventLoop):
                         self.debug("_consumer_worker: stopped flag set, breaking")
                     break
 
+                self._observe_connection(event)
                 if not self._belongs_to_session(event):
                     continue
 
+                self._observe_turn(event)
                 recorder = record_raw_event_fn or getattr(self, "_raw_event_recorder", None)
                 if recorder is not None:
                     recorder(event)
@@ -182,18 +189,34 @@ class ChatEventLoop(BaseEventLoop):
                     self._handle_permission(event)
                     continue
 
+                if event.get("type") == "form.created":
+                    self._handle_form(event)
+                    continue
+
                 if self._pending_recovery_sync:
+                    self._sync_pending_requests()
                     self._pending_recovery_sync = False
                     for synced_event in self._sync_session_messages():
                         self._emit_finalized_event(render_fn, synced_event)
+                    if self._snapshot_terminal is not None:
+                        self._signal_terminal(render_fn, self._snapshot_terminal["outcome"],
+                                              self._snapshot_terminal.get("error"))
+                        continue
 
                 if self._is_session_idle(event):
                     if self.debug:
                         self.debug("_consumer_worker: session idle detected")
                     for synced_event in self._sync_session_messages():
                         self._emit_finalized_event(render_fn, synced_event)
-                    self._emit_event(render_fn, event)
-                    self._state_queue.put((ChatState.IDLE, None))
+                    if event.get("type", "").startswith("session.execution."):
+                        outcome = event["type"].rsplit(".", 1)[1]
+                        error = event.get("data", {}).get("error")
+                    elif self._snapshot_terminal is not None:
+                        outcome = self._snapshot_terminal["outcome"]
+                        error = self._snapshot_terminal.get("error")
+                    else:
+                        outcome, error = "succeeded", None
+                    self._signal_terminal(render_fn, outcome, error)
                     continue
 
                 if self._is_session_busy(event):
@@ -204,16 +227,22 @@ class ChatEventLoop(BaseEventLoop):
                     self._emit_finalized_event(render_fn, fe)
 
         except SseClientError as exc:
+            self._consumer_error = exc
             msg = f"SSE connection lost: {exc}"
             if self.debug:
                 self.debug(f"_consumer_worker: SseClientError: {exc}")
             self._state_queue.put((ChatState.ERROR, msg))
+            self._emit_event(render_fn, {"type": "error", "sessionID": self.session_id,
+                                         "error": {"type": "SseClientError", "message": msg}})
         except Exception as exc:
+            self._consumer_error = exc
             msg = f"Chat consumer error: {exc}"
             if self.debug:
                 import traceback
                 self.debug(f"_consumer_worker: unexpected exception: {traceback.format_exc()}")
             self._state_queue.put((ChatState.ERROR, msg))
+            self._emit_event(render_fn, {"type": "error", "sessionID": self.session_id,
+                                         "error": {"type": "ChatConsumerError", "message": msg}})
         else:
             if self.debug:
                 self.debug("_consumer_worker: event loop ended normally")
@@ -226,17 +255,34 @@ class ChatEventLoop(BaseEventLoop):
     @staticmethod
     def _is_session_busy(event: dict[str, Any]) -> bool:
         event_type = event.get("type", "")
+        if event_type in {"session.execution.started", "session.retry.scheduled"}:
+            return True
         if event_type == "session.status":
-            status = event.get("properties", {}).get("status", {})
-            return status.get("type") == "busy"
+            status = event.get("data", event.get("properties", {})).get("status", {})
+            return status.get("type") in {"busy", "retry"}
         return False
+
+    def _signal_terminal(self, render_fn: Callable, outcome: str, error: Any = None) -> None:
+        if self._turn_terminal_signaled:
+            return
+        self._turn_terminal_signaled = True
+        if self._snapshot_terminal is not None:
+            self._historical_idle_ids.add(self._snapshot_terminal["id"])
+        if outcome != "succeeded":
+            error = error or {"type": "ExecutionInterrupted", "message": "Execution interrupted"}
+            self._emit_event(render_fn, {"type": "error", "sessionID": self.session_id, "error": error})
+        self._emit_event(render_fn, {"type": "session.status", "properties": {
+            "sessionID": self.session_id, "status": {"type": "idle"}}})
+        self._state_queue.put((ChatState.IDLE if outcome == "succeeded" else ChatState.ERROR, error))
 
     def _emit_finalized_event(
         self,
         render_fn: Callable[[Any, str, str, dict[str, Any]], None],
         event: dict[str, Any],
     ) -> None:
-        sig = (event.get("type", ""), event.get("part", {}).get("id", ""))
+        if event.get("type") == "session.execution.snapshot":
+            return
+        sig = self._event_signature(event)
         if sig[1] and sig in self._emitted_signatures:
             return
         self._emitted_signatures.add(sig)

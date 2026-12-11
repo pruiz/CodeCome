@@ -110,7 +110,7 @@ def _wait_for_resume_idle(
         if status is None:
             # The session-status endpoint is unavailable. This is NOT proof the
             # server is dead: under a long busy turn opencode's HTTP control
-            # plane (including /global/health) can block and time out while the
+            # plane (including /api/info) can block and time out while the
             # process is perfectly alive. The authoritative death signal is the
             # child process handle, supplied via liveness_check.
             if liveness_check is not None:
@@ -248,7 +248,7 @@ def _run_single_attempt(
             )
         else:
             try:
-                session_id = create_session(base_url, str(args.phase), args.agent, model, auth_token, workspace_dir)
+                session_id = create_session(base_url, str(args.phase), args.agent, model, auth_token, workspace_dir, variant=variant)
             except OpenCodeRequestError as exc:
                 _record_codecome_event(
                     transcript,
@@ -298,10 +298,33 @@ def _run_single_attempt(
                 )
             except Exception as exc:  # noqa: BLE001
                 consume_error_box["error"] = exc
+                loop = event_loop_box.get("loop")
+                if loop is not None:
+                    loop._consumer_error = exc
 
         consumer = threading.Thread(target=_consume, name=f"codecome-events-{session_id}", daemon=True)
         consumer.start()
 
+        ready_timeout = max(0.1, float(os.environ.get("CODECOME_SSE_READY_TIMEOUT", "30")))
+        ready_deadline = time.monotonic() + ready_timeout
+        try:
+            while "loop" not in event_loop_box:
+                if "error" in consume_error_box:
+                    raise consume_error_box["error"]
+                if not consumer.is_alive() or time.monotonic() >= ready_deadline:
+                    raise RuntimeError("Event consumer ended or timed out before SSE readiness")
+                time.sleep(0.01)
+            event_loop_box["loop"].wait_until_ready(max(0.0, ready_deadline - time.monotonic()))
+            if existing_session_id:
+                event_loop_box["loop"].prime_session_snapshot()
+        except Exception:
+            loop = event_loop_box.get("loop")
+            if loop is not None:
+                loop.stop()
+            consumer.join(timeout=11.0)
+            raise
+
+        event_loop_box["loop"].mark_prompt_pending()
         _record_codecome_event(transcript, "codecome.prompt.send_started", sessionID=session_id)
         try:
             send_prompt_to_session(base_url, session_id, prompt, args.agent, model, variant, auth_token, workspace_dir)
@@ -341,7 +364,11 @@ def _run_single_attempt(
                 ), transcript.path
             raise
         _record_codecome_event(transcript, "codecome.prompt.send_completed", sessionID=session_id)
-        consumer.join()
+        consumer.join(timeout=max(1.0, float(os.environ.get("CODECOME_EXECUTION_TIMEOUT", "3600"))))
+        if consumer.is_alive():
+            event_loop_box["loop"].stop()
+            consumer.join(timeout=11.0)
+            raise TimeoutError("OpenCode execution did not complete within CODECOME_EXECUTION_TIMEOUT")
 
         if "error" in consume_error_box:
             exc = consume_error_box["error"]
@@ -414,4 +441,8 @@ def _run_single_attempt(
     finally:
         transcript.close()
 
+    if run_result.last_finish_reason == "error":
+        return RunStatus.ERROR, session_id, run_result, transcript.path
+    if run_result.last_finish_reason in {"interrupted", "execution_incomplete"}:
+        return RunStatus.INCOMPLETE, session_id, run_result, transcript.path
     return RunStatus.OK, session_id, run_result, transcript.path

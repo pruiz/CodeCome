@@ -1,3 +1,6 @@
+# Copyright (C) 2025-2026 Pablo Ruiz García <pablo.ruiz@gmail.com>
+# SPDX-License-Identifier: GPL-3.0-or-later OR AGPL-3.0-or-later
+
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -10,6 +13,13 @@ from unittest.mock import MagicMock
 from codecome import runner
 from codecome.transcript import Transcript
 from events.phase_loop import RunResult
+
+
+def ready_consume(*args, **kwargs):
+    """A connected deterministic consumer, not an uninitialized thread stub."""
+    loop = MagicMock()
+    kwargs["event_loop_box"]["loop"] = loop
+    return RunResult()
 
 @pytest.fixture
 def mock_args():
@@ -58,7 +68,7 @@ def test_consume_events_renders_and_logs(mock_args, mock_console, monkeypatch):
 def test_run_single_attempt_uses_explicit_transcript_phase(mock_args, mock_console, monkeypatch):
     monkeypatch.setattr(runner, "create_session", lambda *a, **kw: "new_session")
     monkeypatch.setattr(runner, "send_prompt_to_session", lambda *a, **kw: None)
-    monkeypatch.setattr(runner, "_consume_events", lambda *a, **kw: RunResult())
+    monkeypatch.setattr(runner, "_consume_events", ready_consume)
 
     captured = {}
     fake_transcript = MagicMock(spec=Transcript)
@@ -90,7 +100,7 @@ def test_run_single_attempt_success(mock_args, mock_console, monkeypatch):
     monkeypatch.setattr(runner, "send_prompt_to_session", fake_send)
     
     def fake_consume(*a, **kw):
-        return RunResult()
+        return ready_consume(*a, **kw)
     monkeypatch.setattr(runner, "_consume_events", fake_consume)
     
     fake_transcript = MagicMock(spec=Transcript)
@@ -140,7 +150,7 @@ def test_run_single_attempt_existing_session(mock_args, mock_console, monkeypatc
     monkeypatch.setattr(runner, "create_session", lambda *a, **kw: created.append(True))
     monkeypatch.setattr(runner, "get_session_status", lambda *a, **kw: "idle")
     monkeypatch.setattr(runner, "send_prompt_to_session", lambda *a, **kw: None)
-    monkeypatch.setattr(runner, "_consume_events", lambda *a, **kw: RunResult())
+    monkeypatch.setattr(runner, "_consume_events", ready_consume)
     
     fake_transcript = MagicMock(spec=Transcript)
     fake_transcript.path = Path("fake.jsonl")
@@ -159,7 +169,7 @@ def test_run_single_attempt_existing_session(mock_args, mock_console, monkeypatc
 
 def test_run_single_attempt_records_prompt_timeout(mock_args, mock_console, monkeypatch):
     monkeypatch.setattr(runner, "create_session", lambda *a, **kw: "new_session")
-    monkeypatch.setattr(runner, "_consume_events", lambda *a, **kw: RunResult())
+    monkeypatch.setattr(runner, "_consume_events", ready_consume)
 
     def fake_send(*_a, **_kw):
         raise runner.OpenCodeRequestError(
@@ -196,7 +206,7 @@ def test_run_single_attempt_records_prompt_timeout(mock_args, mock_console, monk
 
 def test_run_single_attempt_prompt_timeout_requires_consumer_exit(mock_args, mock_console, monkeypatch):
     monkeypatch.setattr(runner, "create_session", lambda *a, **kw: "new_session")
-    monkeypatch.setattr(runner, "_consume_events", lambda *a, **kw: RunResult())
+    monkeypatch.setattr(runner, "_consume_events", ready_consume)
 
     def fake_send(*_a, **_kw):
         raise runner.OpenCodeRequestError(
@@ -207,10 +217,10 @@ def test_run_single_attempt_prompt_timeout_requires_consumer_exit(mock_args, moc
 
     class AliveThread:
         def __init__(self, *args, **kwargs):
-            pass
+            self.target = kwargs["target"]
 
         def start(self):
-            pass
+            self.target()
 
         def join(self, timeout=None):
             pass
@@ -305,7 +315,7 @@ def test_existing_session_busy_guard_blocks_resume_prompt(mock_args, mock_consol
 
 def test_existing_session_busy_then_idle_sends_resume_prompt(mock_args, mock_console, monkeypatch):
     monkeypatch.setattr(runner, "create_session", lambda *a, **kw: pytest.fail("should not create session"))
-    monkeypatch.setattr(runner, "_consume_events", lambda *a, **kw: RunResult())
+    monkeypatch.setattr(runner, "_consume_events", ready_consume)
     monkeypatch.setenv("CODECOME_RESUME_IDLE_TIMEOUT", "10")
     monkeypatch.setattr(runner.time, "sleep", lambda *_a, **_kw: None)
 

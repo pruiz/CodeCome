@@ -1,3 +1,6 @@
+# Copyright (C) 2025-2026 Pablo Ruiz García <pablo.ruiz@gmail.com>
+# SPDX-License-Identifier: GPL-3.0-or-later OR AGPL-3.0-or-later
+
 """Tests for tools/run-sweep.py."""
 
 from __future__ import annotations
@@ -250,7 +253,7 @@ class TestRunSweepSummaryModelPropagation:
         module.ROOT = orig_root
 
     def test_passes_model_and_variant_flags(self, tmp_path, monkeypatch):
-        """When model and variant are resolved, --model and --variant appear in the command."""
+        """V2 accepts provider/model#variant, not a separate --variant flag."""
         module = _load_run_sweep()
         orig_swp, orig_tmp_dir, orig_root = self._setup_summary_env(module, tmp_path)
 
@@ -283,10 +286,8 @@ class TestRunSweepSummaryModelPropagation:
             cmd = captured_commands[0]
             assert "--model" in cmd
             model_idx = cmd.index("--model")
-            assert cmd[model_idx + 1] == "test-provider/test-model"
-            assert "--variant" in cmd
-            variant_idx = cmd.index("--variant")
-            assert cmd[variant_idx + 1] == "test-variant"
+            assert cmd[model_idx + 1] == "test-provider/test-model#test-variant"
+            assert "--variant" not in cmd
             assert "--thinking" not in cmd
             assert cmd[0] == "opencode"
             assert cmd[1] == "run"
@@ -368,5 +369,21 @@ class TestRunSweepSummaryModelPropagation:
             assert "--variant" not in cmd
             assert "--thinking" not in cmd
             assert cmd[:3] == ["opencode", "run", "--agent"]
+        finally:
+            self._teardown_summary_env(module, orig_swp, orig_tmp_dir, orig_root)
+
+    def test_variant_without_model_fails_before_invoking_cli(self, tmp_path, monkeypatch):
+        module = _load_run_sweep()
+        orig_swp, orig_tmp_dir, orig_root = self._setup_summary_env(module, tmp_path)
+        from codecome.config import RuntimeConfig
+        from unittest.mock import MagicMock
+        rc = RuntimeConfig(model=None, variant="high", model_source="(unknown)",
+                           variant_source="env", thinking_on=False, thinking_source="env")
+        monkeypatch.setattr(module, "resolve_runtime_config", lambda agent: rc)
+        run = MagicMock()
+        monkeypatch.setattr(module.subprocess, "run", run)
+        try:
+            assert module.run_sweep_summary(["src/example.py"], []) == 1
+            run.assert_not_called()
         finally:
             self._teardown_summary_env(module, orig_swp, orig_tmp_dir, orig_root)

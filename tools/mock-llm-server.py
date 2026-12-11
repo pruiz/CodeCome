@@ -18,8 +18,10 @@ The JSON script is a list of actions:
 Multi-turn support:
   A "turn" = optional leading text + all consecutive tool_calls that follow it.
   The turn ends when the next action is text (after tools) or done.
-  The server counts tool result messages in the incoming request to determine
-  which turn to serve (stateless dispatch).
+  The server counts assistant messages in the incoming request to determine
+  which turn to serve (stateless dispatch). Error injection is request-counted:
+  --429-after/--500-after N allow N completions, then fail persistently.
+  Model discovery requests do not consume this threshold.
 
 Usage:
   python tools/mock-llm-server.py --port 0 --script tools/mock-llm-scripts/basic.json
@@ -32,6 +34,7 @@ import argparse
 import json
 import socketserver
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -87,6 +90,8 @@ class MockLLMHandler(BaseHTTPRequestHandler):
     turns: list[list[dict]] = []
     server_version = "MockLLM/1.0"
     request_count: int = 0
+    request_lock = threading.Lock()
+    error_counts: dict[int, int] = {}
     after_429: int = -1
     after_500: int = -1
 
@@ -94,6 +99,10 @@ class MockLLMHandler(BaseHTTPRequestHandler):
         pass
 
     def _send_json(self, data: dict, status: int = 200) -> None:
+        if status >= 400:
+            cls = self.__class__
+            with cls.request_lock:
+                cls.error_counts[status] = cls.error_counts.get(status, 0) + 1
         body = json.dumps(data).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -136,12 +145,14 @@ class MockLLMHandler(BaseHTTPRequestHandler):
                 payload = {}
 
             cls = self.__class__
-            cls.request_count += 1
+            with cls.request_lock:
+                cls.request_count += 1
+                request_count = cls.request_count
 
-            if cls.after_429 >= 0 and cls.request_count > cls.after_429:
+            if cls.after_429 >= 0 and request_count > cls.after_429:
                 self._send_json({"error": {"type": "rate_limit", "message": "Too Many Requests"}}, status=429)
                 return
-            if cls.after_500 >= 0 and cls.request_count > cls.after_500:
+            if cls.after_500 >= 0 and request_count > cls.after_500:
                 self._send_json({"error": {"type": "internal_error", "message": "Internal error"}}, status=500)
                 return
 
@@ -154,7 +165,7 @@ class MockLLMHandler(BaseHTTPRequestHandler):
             if turn_index >= len(turns):
                 turn_index = len(turns) - 1 if turns else 0
 
-            chunks = self._build_chunks_for_turn(turn_index)
+            chunks = _build_chunks(turns, turn_index)
             self._send_sse(chunks)
         else:
             self.send_response(404)
@@ -274,74 +285,6 @@ def _build_chunks(turns: list[list[dict]], turn_index: int) -> list[str]:
     return chunks
 
 
-class MockLLMHandler(BaseHTTPRequestHandler):
-    """Handle OpenAI-compatible requests with deterministic scripted responses."""
-
-    script: list[dict] = []
-    turns: list[list[dict]] = []
-    server_version = "MockLLM/1.0"
-
-    def log_message(self, format: str, *args: object) -> None:
-        pass
-
-    def _send_json(self, data: dict, status: int = 200) -> None:
-        body = json.dumps(data).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def _send_sse(self, chunks: list[str]) -> None:
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "close")
-        self.end_headers()
-        for chunk in chunks:
-            self.wfile.write(f"data: {chunk}\n\n".encode("utf-8"))
-            self.wfile.flush()
-        self.wfile.write(b"data: [DONE]\n\n")
-        self.wfile.flush()
-
-    def do_GET(self) -> None:
-        if self.path == "/v1/models":
-            self._send_json({
-                "object": "list",
-                "data": [{"id": "mockmodel", "object": "model"}],
-            })
-        else:
-            self.send_response(404)
-            self.end_headers()
-
-    def do_POST(self) -> None:
-        if self.path == "/v1/chat/completions":
-            try:
-                content_len = int(self.headers.get("Content-Length", "0"))
-                if content_len:
-                    body = self.rfile.read(content_len)
-                    payload = json.loads(body.decode("utf-8"))
-                else:
-                    payload = {}
-            except Exception:
-                payload = {}
-
-            # Determine which turn to serve based on conversation history.
-            # Each assistant message in the history corresponds to a completed turn.
-            messages = payload.get("messages", [])
-            assistant_count = sum(1 for m in messages if m.get("role") == "assistant")
-            turns = self.__class__.turns
-            turn_index = assistant_count
-            if turn_index >= len(turns):
-                turn_index = len(turns) - 1 if turns else 0
-
-            chunks = _build_chunks(turns, turn_index)
-            self._send_sse(chunks)
-        else:
-            self.send_response(404)
-            self.end_headers()
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description="Mock OpenAI-compatible LLM server")
     parser.add_argument("--port", type=int, default=0, help="Port (0 = ephemeral)")
@@ -363,6 +306,7 @@ def main() -> int:
     MockLLMHandler.after_429 = args.__dict__.get("429_after", -1)
     MockLLMHandler.after_500 = args.__dict__.get("500_after", -1)
     MockLLMHandler.request_count = 0
+    MockLLMHandler.error_counts = {}
 
     with socketserver.ThreadingTCPServer((args.host, args.port), MockLLMHandler) as httpd:
         actual_port = httpd.server_address[1]

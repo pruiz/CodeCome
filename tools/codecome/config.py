@@ -17,7 +17,6 @@ import os
 import re
 import subprocess
 import sys
-from functools import lru_cache
 from pathlib import Path
 from typing import Any, Optional
 
@@ -160,54 +159,57 @@ def _scan_event_for_model(payload: Any) -> Optional[str]:
     return None
 
 
-def _discover_opencode_default_model() -> Optional[str]:
-    """Best-effort: return the model used in the most recent opencode session."""
-    worktree = str(ROOT)
+def _existing_service_url() -> Optional[str]:
+    """V2.5.1 status prints a URL or 'stopped'; unlike api, it never starts service."""
+    from urllib.parse import urlsplit
 
-    queries = [
-        (
-            "SELECT s.model FROM session s "
-            "JOIN project p ON s.project_id = p.id "
-            f"WHERE p.worktree = '{worktree}' AND s.model IS NOT NULL "
-            "ORDER BY s.time_updated DESC LIMIT 1"
-        ),
-        (
-            "SELECT s.model FROM session s "
-            "WHERE s.model IS NOT NULL "
-            "ORDER BY s.time_updated DESC LIMIT 1"
-        ),
-    ]
+    try:
+        result = subprocess.run(["opencode", "service", "status"], cwd=ROOT,
+                                capture_output=True, text=True, timeout=_DISCOVERY_TIMEOUT_S)
+        url = result.stdout.strip()
+        parsed = urlsplit(url)
+        if (result.returncode == 0 and parsed.scheme in {"http", "https"}
+                and parsed.netloc and not any(char.isspace() for char in url)):
+            return url
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return None
 
-    for query in queries:
-        try:
-            result = subprocess.run(
-                ["opencode", "db", query, "--format", "tsv"],
-                capture_output=True,
-                text=True,
-                timeout=_DISCOVERY_TIMEOUT_S,
-            )
-        except (FileNotFoundError, subprocess.SubprocessError, OSError):
-            return None
+
+def _read_opencode_api(path: str, *, server: str | None = None) -> Any:
+    """Read metadata only from an existing/explicit server, inheriting CLI auth env."""
+    server = server if server is not None else _existing_service_url()
+    if not server:
+        return None
+    try:
+        result = subprocess.run(
+            ["opencode", "api", "get", path, "--server", server], cwd=ROOT,
+            capture_output=True, text=True, timeout=_DISCOVERY_TIMEOUT_S,
+        )
         if result.returncode != 0:
-            continue
+            return None
+        response = json.loads(result.stdout)
+        return response.get("data") if isinstance(response, dict) else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
 
-        lines = [ln for ln in (result.stdout or "").splitlines() if ln.strip()]
-        if len(lines) < 2:
-            continue
-        raw = lines[-1]
-        try:
-            obj = json.loads(raw)
-        except json.JSONDecodeError:
-            return raw if raw and raw != "model" else None
 
-        if isinstance(obj, dict):
-            mid = obj.get("id") or obj.get("modelID")
-            pid = obj.get("providerID")
-            if pid and mid:
-                return f"{pid}/{mid}"
-            if mid:
-                return str(mid)
+def _discover_opencode_default_model(agent_name: str | None = None, *, server: str | None = None) -> Optional[str]:
+    """Resolve native agent/default selection using public V2 metadata, not SQL."""
+    from urllib.parse import quote, urlencode
 
+    server = server if server is not None else _existing_service_url()
+    if not server:
+        return None
+    location = "?" + urlencode({"location[directory]": str(ROOT)})
+    if agent_name:
+        agent = _read_opencode_api("/api/agent/" + quote(agent_name, safe="") + location, server=server)
+        ref = agent.get("model") if isinstance(agent, dict) else None
+        if isinstance(ref, dict) and ref.get("providerID") and ref.get("id"):
+            return f"{ref['providerID']}/{ref['id']}" + (f"#{ref['variant']}" if ref.get("variant") else "")
+    model = _read_opencode_api("/api/model/default" + location, server=server)
+    if isinstance(model, dict) and model.get("providerID") and model.get("id"):
+        return f"{model['providerID']}/{model['id']}" + (f"#{model['variant']}" if model.get("variant") else "")
     return None
 
 
@@ -245,56 +247,14 @@ def _strip_probe_unsafe_flags(command: list[str]) -> list[str]:
     return stripped
 
 
-@lru_cache(maxsize=32)
 def _probe_effective_model(probe_key: tuple[str, ...]) -> Optional[str]:
-    command = list(probe_key)
-    session_id: str | None = None
-    try:
-        result = subprocess.run(
-            command + ["Reply with exactly OK."],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            timeout=_MODEL_PROBE_TIMEOUT_S,
-        )
-        if result.returncode != 0:
-            return None
-
-        lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-        if not lines:
-            return None
-
-        first = json.loads(lines[0])
-        if not isinstance(first, dict):
-            return None
-        session_id = first.get("sessionID")
-        if not isinstance(session_id, str) or not session_id:
-            return None
-
-        exported = subprocess.run(
-            ["opencode", "export", session_id],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            timeout=_MODEL_PROBE_TIMEOUT_S,
-        )
-        if exported.returncode != 0:
-            return None
-        return _extract_model_from_export(exported.stdout)
-    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
-        return None
-    finally:
-        if session_id:
-            try:
-                subprocess.run(
-                    ["opencode", "session", "delete", session_id],
-                    cwd=ROOT,
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                )
-            except (OSError, subprocess.SubprocessError):
-                pass
+    """Legacy banner hook, now read-only V2 metadata (no throwaway LLM calls)."""
+    tokens = list(probe_key)
+    if "--standalone" in tokens:
+        return None  # The future private server must resolve its own selection.
+    agent = _extract_flag_value(tokens, ("--agent",))
+    server = _extract_flag_value(tokens, ("--server",))
+    return _discover_opencode_default_model(agent, server=server)
 
 
 def _read_codecome_yml_agent(agent_name: str) -> tuple[Optional[str], Optional[str]]:
@@ -344,9 +304,11 @@ def resolve_model_and_variant(
     elif yaml_model:
         model, model_source = yaml_model, "codecome.yml"
     else:
-        discovered = _discover_opencode_default_model() if discover_default else None
+        server = _extract_flag_value(opencode_args_tokens, ("--server",))
+        discovered = (_discover_opencode_default_model(agent_name, server=server)
+                      if discover_default and "--standalone" not in opencode_args_tokens else None)
         if discovered:
-            model, model_source = discovered, "opencode session history"
+            model, model_source = discovered, "opencode default model"
         else:
             model, model_source = None, "(unknown)"
 
@@ -359,6 +321,10 @@ def resolve_model_and_variant(
     else:
         variant, variant_source = None, "(unknown)"
 
+    if model and "#" in model:
+        model, embedded_variant = model.split("#", 1)
+        if variant is None and embedded_variant:
+            variant, variant_source = embedded_variant, model_source
     return model, variant, model_source, variant_source
 
 
@@ -369,24 +335,11 @@ def resolve_runtime_model_for_banner(
     variant_source: str,
     probe_command: list[str],
 ) -> tuple[Optional[str], Optional[str], str, str]:
-    """Prefer the actual runtime model over a historical guess.
+    """Refresh unpinned selection from read-only native V2 metadata.
 
-    Env/YAML/CLI-pinned values remain authoritative.  Falls back to a
-    throwaway probe session when the source is historical or unknown.
-
-    Args:
-        args_model: Model string from CLI args (e.g. "openai/gpt-5").
-        args_variant: Variant string from CLI args.
-        model_source: Where ``args_model`` came from (e.g. "OPENCODE_ARGS").
-        variant_source: Where ``args_variant`` came from.
-        probe_command: The full ``sys.argv``-like token list that will be
-            executed for the probe.  Unsafe flags such as ``--session``,
-            ``--continue``, ``--title``, ``--port`` are stripped internally
-            before the probe is run.
-
-    Returns:
-        A 4-tuple of (model, variant, model_source, variant_source).  When a
-        probe succeeds the model_source becomes "runtime probe".
+    Env/YAML/CLI-pinned values remain authoritative. The legacy probe_command
+    supplies agent/server selection; inherited CLI auth is preserved. No prompt,
+    session, or server process is started for discovery.
     """
     if model_source in {"OPENCODE_ARGS", "env CODECOME_MODEL", "codecome.yml"}:
         return args_model, args_variant, model_source, variant_source
@@ -394,7 +347,10 @@ def resolve_runtime_model_for_banner(
     probe_command_clean = _strip_probe_unsafe_flags(probe_command)
     probed = _probe_effective_model(tuple(probe_command_clean))
     if probed:
-        return probed, args_variant, "runtime probe", variant_source
+        model, _, embedded_variant = probed.partition("#")
+        if args_variant is None and embedded_variant:
+            return model, embedded_variant, "opencode default model", "opencode default model"
+        return model, args_variant, "opencode default model", variant_source
 
     return args_model, args_variant, model_source, variant_source
 
@@ -488,7 +444,8 @@ def show_model_table(agent_name: str) -> int:
     env_model = (os.environ.get("CODECOME_MODEL") or "").strip() or None
     env_variant = (os.environ.get("CODECOME_MODEL_VARIANT") or "").strip() or None
     yaml_model, yaml_variant = _read_codecome_yml_agent(agent_name)
-    discovered = _discover_opencode_default_model()
+    discovered = (_discover_opencode_default_model(agent_name, server=_extract_flag_value(extra_args, ("--server",)))
+                  if "--standalone" not in extra_args else None)
 
     model, variant, model_source, variant_source = resolve_model_and_variant(
         agent_name, extra_args
@@ -503,7 +460,7 @@ def show_model_table(agent_name: str) -> int:
     print(f"  {C.DIM}env CODECOME_MODEL{C.RESET}            model={fmt(env_model)}")
     print(f"  {C.DIM}env CODECOME_MODEL_VARIANT{C.RESET}    variant={fmt(env_variant)}")
     print(f"  {C.DIM}codecome.yml{C.RESET}                  model={fmt(yaml_model)}  variant={fmt(yaml_variant)}")
-    print(f"  {C.DIM}opencode session history{C.RESET}      model={fmt(discovered)}")
+    print(f"  {C.DIM}opencode default model{C.RESET}      model={fmt(discovered)}")
     print(f"  {C.DIM}runtime probe{C.RESET}                 not run by show-model")
     print()
     effective_model = model or "(unknown)"

@@ -1,3 +1,6 @@
+# Copyright (C) 2025-2026 Pablo Ruiz García <pablo.ruiz@gmail.com>
+# SPDX-License-Identifier: GPL-3.0-or-later OR AGPL-3.0-or-later
+
 from __future__ import annotations
 
 import json
@@ -207,7 +210,7 @@ class TestSseClient:
 
     def test_parse_buffer_ignores_comment_lines(self, sse_cls):
         client = sse_cls("http://localhost:8080")
-        assert client._parse_buffer([":comment", "data: 42"]) == 42
+        assert client._parse_buffer([":comment", 'data: {"type":"server.connected"}']) == {"type": "server.connected"}
 
     def test_parse_buffer_no_data_returns_none(self, sse_cls):
         client = sse_cls("http://localhost:8080")
@@ -394,7 +397,7 @@ class TestServerRunner:
             def wait(self, timeout=None): return 0
 
         monkeypatch.setattr("opencode.serve._find_free_port", lambda hostname: 54321)
-        monkeypatch.setattr("opencode.serve._try_fetch_json", lambda url, timeout, auth_token=None: {"healthy": True, "version": "1.14.50"})
+        monkeypatch.setattr("opencode.serve._try_fetch_json", lambda url, timeout, auth_token=None: {"version": "2.5.1", "pid": 1234})
         monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: FakeProc())
 
         runner = ServerRunner()
@@ -432,8 +435,14 @@ class TestPhaseEventLoopEndToEnd:
     """End-to-end tests for PhaseEventLoop consuming a controlled SSE stream."""
 
     @pytest.fixture
-    def event_loop_objects(self):
+    def event_loop_objects(self, monkeypatch):
         SseClient, SseClientError, StateTracker, emit_event, PhaseEventLoop, RunResult = load_events()
+        # Controlled SSE tests must not perform accidental real HTTP requests.
+        class EmptyPage:
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def read(self): return b'{"data": [], "cursor": {}}'
+        monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: EmptyPage())
         return PhaseEventLoop, RunResult, SseClient
 
     def test_full_run_emits_expected_events(self, event_loop_objects, monkeypatch):
@@ -487,7 +496,7 @@ class TestPhaseEventLoopEndToEnd:
         def fake_urlopen(req, **kw):
             if req.full_url.endswith("/permission/perm-1/reply"):
                 captured_perms.append((req.full_url, req.data))
-            return type("R", (), {"read": lambda: b"{}", "__enter__": lambda s: s, "__exit__": lambda *a: None})()
+            return type("R", (), {"read": lambda s: b'{"data": [], "cursor": {}}', "__enter__": lambda s: s, "__exit__": lambda *a: None})()
 
         _patch_phase_sse_client(monkeypatch, FakeSseClient)
         monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
@@ -498,7 +507,7 @@ class TestPhaseEventLoopEndToEnd:
         assert result.last_permission_error == "tool permission rejected: bash"
         assert len(captured_perms) == 1
         assert "permission/perm-1/reply" in captured_perms[0][0]
-        assert json.loads(captured_perms[0][1]) == {"reply": "reject", "message": "Auto-rejected by CodeCome configuration"}
+        assert json.loads(captured_perms[0][1]) == {"decision": "reject", "message": "Auto-rejected by CodeCome configuration"}
 
     def test_session_idle_stops_consuming(self, event_loop_objects, monkeypatch):
         PhaseEventLoop, RunResult, SseClient = event_loop_objects
@@ -608,8 +617,8 @@ class TestPhaseEventLoopEndToEnd:
         }]
 
         def fake_urlopen(req, **kw):
-            if req.full_url.endswith("/session/sess-1/message"):
-                return FakeResp(messages_payload)
+            if req.full_url.endswith("/api/session/sess-1/message?order=asc"):
+                return FakeResp({"data": messages_payload, "cursor": {}})
             raise AssertionError(f"unexpected urlopen call: {req.full_url}")
 
         _patch_phase_sse_client(monkeypatch, FakeSseClient)
@@ -653,8 +662,8 @@ class TestPhaseEventLoopEndToEnd:
         messages_payload = [{"info": live_info, "parts": []}]
 
         def fake_urlopen(req, **kw):
-            if req.full_url.endswith("/session/sess-1/message"):
-                return FakeResp(messages_payload)
+            if req.full_url.endswith("/api/session/sess-1/message?order=asc"):
+                return FakeResp({"data": messages_payload, "cursor": {}})
             raise AssertionError(f"unexpected urlopen call: {req.full_url}")
 
         _patch_phase_sse_client(monkeypatch, FakeSseClient)
@@ -696,8 +705,8 @@ class TestPhaseEventLoopEndToEnd:
         }]
 
         def fake_urlopen(req, **kw):
-            if req.full_url.endswith("/session/sess-1/message"):
-                return FakeResp(messages_payload)
+            if req.full_url.endswith("/api/session/sess-1/message?order=asc"):
+                return FakeResp({"data": messages_payload, "cursor": {}})
             raise AssertionError(f"unexpected urlopen call: {req.full_url}")
 
         _patch_phase_sse_client(monkeypatch, FakeSseClient)

@@ -1,3 +1,6 @@
+# Copyright (C) 2025-2026 Pablo Ruiz García <pablo.ruiz@gmail.com>
+# SPDX-License-Identifier: GPL-3.0-or-later OR AGPL-3.0-or-later
+
 import sys
 from pathlib import Path
 
@@ -13,7 +16,7 @@ def test_base_event_loop_session_filter_and_idle_detection():
 
     assert loop._belongs_to_session({"properties": {"sessionID": "session-1"}})
     assert not loop._belongs_to_session({"properties": {"sessionID": "other"}})
-    assert loop._belongs_to_session({"properties": {}})
+    assert not loop._belongs_to_session({"properties": {}})
 
     assert loop._is_session_idle({"type": "session.idle"})
     assert loop._is_session_idle({"type": "session.status", "properties": {"status": {"type": "idle"}}})
@@ -39,7 +42,7 @@ def test_base_event_loop_headers_include_auth_and_workspace():
 def test_phase_event_loop_returns_result_on_idle(monkeypatch):
     events = [
         {"type": "session.status", "properties": {"sessionID": "session-1", "status": {"type": "busy"}}},
-        {"type": "step_finish", "part": {"id": "finish-1", "reason": "stop", "tokens": {"output": 3}}},
+        {"type": "step_finish", "sessionID": "session-1", "part": {"id": "finish-1", "reason": "stop", "tokens": {"output": 3}}},
         {"type": "session.status", "properties": {"sessionID": "session-1", "status": {"type": "idle"}}},
     ]
 
@@ -96,6 +99,7 @@ def test_chat_event_loop_recovery_sync_emits_synced_events(monkeypatch):
     loop = ChatEventLoop("http://server", "session-1", console=None)
     synced = {"type": "text", "part": {"id": "synced-text"}, "content": "missed"}
     monkeypatch.setattr(loop, "_sync_session_messages", lambda: [synced])
+    monkeypatch.setattr(loop, "_sync_pending_requests", lambda: None)
 
     rendered = []
     raw_events = []

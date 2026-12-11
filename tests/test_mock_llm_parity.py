@@ -1,10 +1,12 @@
+# Copyright (C) 2025-2026 Pablo Ruiz García <pablo.ruiz@gmail.com>
+# SPDX-License-Identifier: GPL-3.0-or-later OR AGPL-3.0-or-later
+
 from __future__ import annotations
 
 import json
-import socket
 import subprocess
 import sys
-import time
+import tempfile
 import urllib.request
 from pathlib import Path
 
@@ -25,50 +27,19 @@ def load_parity_module():
     return mod
 
 
-def _find_free_port(host: str = "127.0.0.1") -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind((host, 0))
-        s.listen(1)
-        return int(s.getsockname()[1])
-
-
 class TestMockLLMServer:
     """Unit tests for the mock LLM server."""
 
     @pytest.fixture(scope="class")
-    def server_proc(self):
+    @classmethod
+    def server_proc(cls):
         script = ROOT / "tools" / "mock-llm-scripts" / "basic.json"
-        port = _find_free_port()
-        proc = subprocess.Popen(
-            [sys.executable, str(ROOT / "tools" / "mock-llm-server.py"), "--port", str(port), "--script", str(script)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        # Health-check
-        deadline = time.time() + 5.0
-        while time.time() < deadline:
-            if proc.poll() is not None:
-                stderr = proc.stderr.read() if proc.stderr else ""
-                pytest.fail(f"Mock server exited early (code {proc.returncode}). stderr: {stderr}")
-            try:
-                req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/models", method="GET")
-                with urllib.request.urlopen(req, timeout=1.0) as resp:
-                    if resp.status == 200:
-                        break
-            except Exception:
-                pass
-            time.sleep(0.2)
-        else:
-            proc.terminate()
-            pytest.fail("Mock server failed to start")
-        yield proc, port
-        proc.terminate()
+        mod = load_parity_module()
+        info = mod.start_mock_server(script)
         try:
-            proc.wait(timeout=5.0)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+            yield info, info.port
+        finally:
+            mod.stop_mock_server(info)
 
     def test_models_endpoint(self, server_proc):
         _, port = server_proc
@@ -211,13 +182,41 @@ class TestMockLLMParityConfig:
 
     def test_opencode_config_uses_mockllm_port_interpolation(self):
         config = json.loads((ROOT / "opencode.json").read_text(encoding="utf-8"))
-        base_url = config["provider"]["test"]["options"]["baseURL"]
+        provider = config.get("providers", config.get("provider"))["test"]
+        base_url = provider.get("settings", provider.get("options"))["baseURL"]
         assert base_url == "http://127.0.0.1:{env:MOCKLLM_PORT}/v1"
 
 
 @pytest.mark.slow
 class TestMockLLMParity:
     """End-to-end parity tests (heavy — invoke real opencode CLI)."""
+
+    @pytest.fixture(autouse=True)
+    def native_local_provider(self, monkeypatch, tmp_path):
+        # Exercise the actual checked-in provider configuration. The overlay
+        # only isolates provider policy and introduces a deliberate permission
+        # request; it must not repair a broken provider configuration.
+        config = json.loads((ROOT / "opencode.json").read_text(encoding="utf-8"))
+        assert config["providers"]["test"]["package"] == "aisdk:@ai-sdk/openai-compatible"
+        scratch = tempfile.TemporaryDirectory(prefix="parity-permission-", dir=ROOT / "tmp")
+        marker = Path(scratch.name) / "permission-input.txt"
+        marker_relative = str(marker.relative_to(ROOT))
+        monkeypatch.setenv("OPENCODE_CONFIG_CONTENT", json.dumps({
+            "compaction": {"auto": False},
+            "agents": {"test": {"permissions": [
+                {"action": "*", "resource": "*", "effect": "allow"},
+                {"action": "read", "resource": marker_relative, "effect": "ask"},
+            ]}},
+            "policies": [
+                {"action": "provider.use", "resource": "*", "effect": "deny"},
+                {"action": "provider.use", "resource": "test", "effect": "allow"},
+            ],
+        }))
+        marker.write_text("MOCK_PERMISSION_SENTINEL_DO_NOT_READ\n", encoding="utf-8")
+        try:
+            yield marker_relative
+        finally:
+            scratch.cleanup()
 
     @pytest.mark.parametrize("script", [
     ROOT / "tools" / "mock-llm-scripts" / "basic.json",
@@ -226,9 +225,16 @@ class TestMockLLMParity:
     ROOT / "tools" / "mock-llm-scripts" / "comprehensive.json",
     ROOT / "tools" / "mock-llm-scripts" / "with_permission_multi.json",
 ])
-    def test_parity_script(self, script: Path):
+    def test_parity_script(self, script: Path, tmp_path, native_local_provider):
+        if script.stem.startswith("with_permission"):
+            actions = json.loads(script.read_text())
+            actions[1]["arguments"]["path"] = native_local_provider
+            local_script = tmp_path / script.name
+            local_script.write_text(json.dumps(actions), encoding="utf-8")
+            script = local_script
+        out_dir = tmp_path / script.stem
         result = subprocess.run(
-            [sys.executable, str(ROOT / "tools" / "mock-llm-parity.py"), "--script", str(script), "--timeout", "45"],
+            [sys.executable, str(ROOT / "tools" / "mock-llm-parity.py"), "--script", str(script), "--timeout", "45", "--out-dir", str(out_dir)],
             cwd=ROOT,
             capture_output=True,
             text=True,
@@ -238,21 +244,78 @@ class TestMockLLMParity:
             f"Parity failed for {script.name}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
         )
         assert "Parity OK" in result.stdout
+        permission_case = script.stem.startswith("with_permission")
+        for source in ("run", "serve"):
+            events = json.loads((out_dir / f"{source}.json").read_text())
+            assert any(e.get("type") == "text" and e.get("part", {}).get("text") for e in events)
+            tools = {e["part"].get("callID", e["part"].get("id")): e["part"]
+                     for e in map(load_parity_module().normalize_event, events)
+                     if e is not None and e.get("type") == "tool_use"}
+            raw_parts = {e["part"].get("state", {}).get("id", e["part"].get("id")): e["part"]
+                         for e in events if e.get("type") == "tool_use"}
+            def full_result(call_id):
+                # Semantic assertions use the untruncated evidence, not parity's
+                # compact representation of very large file outputs.
+                state = raw_parts[call_id]["state"]
+                content = state.get("content", state.get("metadata", {}).get("content"))
+                return "\n".join(c.get("text", "") for c in content) if content else state.get("output", "")
+            expected_calls = {a["id"] for a in json.loads(script.read_text()) if a["type"] == "tool_call"}
+            assert set(tools) == expected_calls
+            assert set(raw_parts) == expected_calls
+            for call_id, part in tools.items():
+                state = part["state"]
+                if permission_case and call_id == "call_1":
+                    assert state["status"] == "error"
+                    assert "permission" in state.get("error", "").lower(), state
+                    assert "MOCK_PERMISSION_SENTINEL" not in full_result(call_id)
+                    expected_error = ("This non-interactive run cannot ask the user for permission, so the request was rejected. Continue without this action."
+                                      if source == "run" else "Auto-rejected by CodeCome configuration")
+                    assert raw_parts[call_id]["state"]["error"] == expected_error
+                else:
+                    assert state["status"] == "completed", state
+                    assert "error" not in state, state
+                    assert full_result(call_id), raw_parts[call_id]
+                    assert "<tool-repair>" not in full_result(call_id), raw_parts[call_id]
+            if "call_1" in tools and not permission_case:
+                assert "CodeCome" in full_result("call_1")
+            if script.stem == "with_permission_multi":
+                assert "CodeCome" in full_result("call_2")
+            if script.stem == "comprehensive":
+                assert tools["call_7"]["tool"] == "shell"
+                assert "hello" in full_result("call_7")
+                assert "original" in full_result("call_8")
+        evidence = json.loads((out_dir / "serve-evidence.json").read_text())
+        assert evidence["execution_terminal"] == ["session.execution.succeeded"], evidence
+        assert evidence["session_stalled"] is False
+        assert evidence["last_finish_reason"] == "stop", evidence
+        if permission_case:
+            assert len(evidence["permission_requests"]) == 1, evidence
+            requested = evidence["permission_requests"][0]["data"]
+            assert requested["action"] == "read"
+            assert requested["resources"] == [native_local_provider]
+            assert requested["source"]["id"] == "call_1"
+            assert evidence["permission_rejection"] == "tool permission rejected: read"
+        else:
+            assert evidence["permission_requests"] == []
+            assert evidence["permission_rejection"] is None
 
     @pytest.mark.parametrize("script,error_arg", [
-        (ROOT / "tools" / "mock-llm-scripts" / "rate_limit_retry.json", ["--429-after", "1"]),
-        (ROOT / "tools" / "mock-llm-scripts" / "internal_error.json", ["--500-after", "1"]),
+        (ROOT / "tools" / "mock-llm-scripts" / "rate_limit_retry.json", ["--429-after", "0"]),
+        (ROOT / "tools" / "mock-llm-scripts" / "internal_error.json", ["--500-after", "0"]),
     ])
     def test_parity_script_with_error(self, script: Path, error_arg: list[str]):
         result = subprocess.run(
             [sys.executable, str(ROOT / "tools" / "mock-llm-parity.py"),
-             "--script", str(script), "--timeout", "60"] + error_arg,
+             "--script", str(script), "--timeout", "10"] + error_arg,
             cwd=ROOT,
             capture_output=True,
             text=True,
             timeout=180.0,
         )
-        assert result.returncode == 0, (
-            f"Parity failed for {script.name}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
-        )
-        assert "Parity OK" in result.stdout
+        # Permanent injection is not a successful retry scenario. V2 may
+        # terminate with an error or keep retrying until our explicit deadline.
+        assert result.returncode != 0
+        assert "Parity OK" not in result.stdout
+        assert "Parity FAILED" in result.stderr
+        status = error_arg[0][2:5]
+        assert f'"{status}":' in result.stderr, result.stderr

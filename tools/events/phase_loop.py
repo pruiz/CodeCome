@@ -61,6 +61,7 @@ class PhaseEventLoop(BaseEventLoop):
         # decide whether a stream drop should be tolerated (still busy) or is a
         # genuine end-of-turn.
         self._session_busy = False
+        self._native_turn_seen = False
         # No-progress watchdog: when a busy turn produces no meaningful SSE
         # events for this long, treat the turn as stalled (hung model/provider)
         # so the harness can restart the server and retry instead of waiting
@@ -112,7 +113,11 @@ class PhaseEventLoop(BaseEventLoop):
                 nonlocal _any_step_finish_seen, _step_finish_count
                 nonlocal _last_finish_reason, _last_finish_tokens
                 for fe in finalized_events:
-                    sig = (fe.get("type", ""), fe.get("part", {}).get("id", ""))
+                    if fe.get("type") == "session.execution.snapshot":
+                        _any_step_finish_seen, _step_finish_count, _last_finish_reason, _last_finish_tokens = self._update_result(
+                            fe, _any_step_finish_seen, _step_finish_count, _last_finish_reason, _last_finish_tokens)
+                        continue
+                    sig = self._event_signature(fe)
                     if sig[1] and sig in self._emitted_signatures:
                         continue
                     self._emitted_signatures.add(sig)
@@ -125,9 +130,13 @@ class PhaseEventLoop(BaseEventLoop):
                 if self._stopped:
                     break
 
+                self._observe_connection(event)
                 if not self._belongs_to_session(event):
                     continue
 
+                if isinstance(event.get("data"), dict) and event.get("type", "").startswith("session."):
+                    self._native_turn_seen = True
+                self._observe_turn(event)
                 self._note_progress(event)
 
                 if record_raw_event_fn is not None:
@@ -143,6 +152,10 @@ class PhaseEventLoop(BaseEventLoop):
                         _last_permission_error = perm_err
                     continue
 
+                if event.get("type") == "form.created":
+                    self._handle_form(event)
+                    continue
+
                 self._track_session_busy(event)
 
                 _is_idle = self._is_session_idle(event)
@@ -151,6 +164,8 @@ class PhaseEventLoop(BaseEventLoop):
 
                 finalized_events = self._tracker.ingest(event)
 
+                if self._pending_recovery_sync:
+                    self._sync_pending_requests()
                 if self._should_sync_session_messages(event):
                     finalized_events.extend(self._sync_session_messages())
 
@@ -166,7 +181,25 @@ class PhaseEventLoop(BaseEventLoop):
 
                 emit_finalized(finalized_events)
 
+                if event.get("type", "").startswith("session.execution.") and _is_idle:
+                    outcome = event["type"].rsplit(".", 1)[1]
+                    _last_finish_reason = self._outcome_reason(outcome, _last_finish_reason)
+
+                if self._snapshot_terminal is not None:
+                    self._session_busy = False
+                    if (self._snapshot_terminal.get("outcome") != "succeeded"
+                            and event.get("type") not in {"session.execution.failed", "session.execution.interrupted"}):
+                        emit_event(render_fn, self.console, self.phase, self.label, {
+                            "type": "error", "sessionID": self.session_id,
+                            "error": self._snapshot_terminal.get("error") or {"message": "Execution interrupted"}})
+                    if not _is_idle:
+                        event = {"type": "session.status", "properties": {
+                            "sessionID": self.session_id, "status": {"type": "idle"}}}
+
                 if self._is_session_idle(event):
+                    if isinstance(event.get("data"), dict):
+                        event = {"type": "session.status", "properties": {
+                            "sessionID": self.session_id, "status": {"type": "idle"}}}
                     self._idle_event_to_sync_and_emit = None
                     idle_sig = (event.get("type", ""), event.get("properties", {}).get("sessionID", ""))
                     if idle_sig[1] and idle_sig in self._emitted_signatures:
@@ -181,8 +214,11 @@ class PhaseEventLoop(BaseEventLoop):
                         _last_permission_error, self.session_id,
                     )
 
-        except SseClientError:
-            pass
+        except SseClientError as exc:
+            self._consumer_error = exc
+            if not self._ready.is_set():
+                raise
+            self._server_unreachable = True
 
         if self._session_idle_via_status:
             emit_finalized(self._sync_session_messages())
@@ -202,9 +238,14 @@ class PhaseEventLoop(BaseEventLoop):
                 _last_permission_error, self.session_id,
             )
 
-        if self._session_stalled and _last_finish_reason not in ("stop", "idle"):
+        if self._native_turn_seen:
+            # A finished model step is not a finished execution. A transport
+            # failure after finish=stop must not turn an unobserved outcome into
+            # success; only a terminal lifecycle event or idle reconciliation is.
+            _last_finish_reason = "execution_incomplete"
+        if self._session_stalled and (_last_finish_reason not in ("stop", "idle") or self._native_turn_seen):
             _last_finish_reason = "session_stalled"
-        if self._server_unreachable and _last_finish_reason not in ("stop", "idle"):
+        if self._server_unreachable and (_last_finish_reason not in ("stop", "idle") or self._native_turn_seen):
             _last_finish_reason = "server_unreachable"
 
         return self._build_result(
@@ -228,9 +269,13 @@ class PhaseEventLoop(BaseEventLoop):
 
     def _track_session_busy(self, event: dict[str, Any]) -> None:
         """Record the latest session busy/idle state seen on the SSE stream."""
-        if event.get("type") == "session.status":
-            status_type = event.get("properties", {}).get("status", {}).get("type")
-            if status_type == "busy":
+        if event.get("type") in {"session.execution.started", "session.retry.scheduled"}:
+            self._session_busy = True
+        elif event.get("type") in {"session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"}:
+            self._session_busy = False
+        elif event.get("type") == "session.status":
+            status_type = event.get("data", event.get("properties", {})).get("status", {}).get("type")
+            if status_type in {"busy", "retry"}:
                 self._session_busy = True
             elif status_type == "idle":
                 self._session_busy = False
@@ -282,7 +327,18 @@ class PhaseEventLoop(BaseEventLoop):
         consuming so the harness can restart the server and retry.
         """
         if not self._session_busy:
-            return False
+            # The stream is connected before the prompt is submitted. A silent
+            # read tick in that gap (or while the inbox awaits delivery) is not
+            # a completed execution. Keep waiting, with the same bounded guard.
+            if not self._ready.is_set() or self._stopped:
+                return False
+            if self._stalled():
+                self._session_stalled = True
+                return False
+            if self._liveness_check is not None and not self._liveness_check():
+                self._server_unreachable = True
+                return False
+            return True
         if self._stalled():
             if self._status_probe_reports_idle():
                 return False
@@ -338,6 +394,8 @@ class PhaseEventLoop(BaseEventLoop):
             self._pending_recovery_sync = False
             return True
         event_type = event.get("type", "")
+        if self._is_session_idle(event):
+            return True
         if event_type == "session.idle":
             return True
         if event_type == "session.status":
@@ -355,6 +413,8 @@ class PhaseEventLoop(BaseEventLoop):
         last_finish_tokens: dict[str, Any],
     ) -> tuple[bool, int, str | None, dict[str, Any]]:
         event_type = event.get("type", "")
+        if event_type == "session.execution.snapshot":
+            last_finish_reason = self._outcome_reason(event.get("outcome", ""), last_finish_reason)
         if event_type == "step_finish":
             any_step_finish_seen = True
             step_finish_count += 1

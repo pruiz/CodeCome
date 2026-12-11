@@ -11,21 +11,23 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import copy
 import difflib
+import hashlib
+import importlib
 import json
 import os
-import socket
+import signal
+import socketserver
+import threading
 import subprocess
 import sys
-import time
-import urllib.request
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
+from codecome.session import create_session, send_prompt_to_session  # noqa: E402
 from events.phase_loop import PhaseEventLoop  # noqa: E402
 from opencode.serve import ServerRunner  # noqa: E402
 
@@ -35,10 +37,9 @@ DEFAULT_AGENT = "test"
 DEFAULT_TIMEOUT_S = 30.0
 MOCK_HOST = "127.0.0.1"
 
-# Events that should be ignored for parity (serve-only, lifecycle, or volatile config).
-# Note: session.status (retry/busy) is NOT serve-only when _CODECOME_INSIDE_HARNESS=1
-# because the status-forwarder plugin emits them to stdout.
-# session.idle is deprecated and serve-only.
+# Events ignored for parity (serve-only, lifecycle, or volatile config).
+# V2 CLI JSON omits busy/idle execution notifications; normalization drops those
+# while retaining any retry diagnostics. Deprecated V1 session.idle is ignored.
 _PARITY_IGNORED_TYPES = {
     "server.connected",
     "server.heartbeat",
@@ -121,89 +122,42 @@ def _write_json(path: Path, payload: Any) -> None:
 
 
 class MockServerInfo:
-    """Lightweight wrapper around a running mock server process."""
+    """Own an in-process local provider without spawning another Python tool."""
 
-    __slots__ = ("proc", "port")
+    __slots__ = ("server", "thread", "port")
 
-    def __init__(self, proc: subprocess.Popen[Any], port: int) -> None:
-        self.proc = proc
-        self.port = port
-
-
-def _find_free_port(host: str = MOCK_HOST) -> int:
-    """Find a free TCP port on the given host."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind((host, 0))
-        s.listen(1)
-        return int(s.getsockname()[1])
+    def __init__(self, server: socketserver.ThreadingTCPServer, thread: threading.Thread) -> None:
+        self.server = server
+        self.thread = thread
+        self.port = int(server.server_address[1])
 
 
 def start_mock_server(script_path: Path, host: str = MOCK_HOST, after_429: int = -1, after_500: int = -1) -> MockServerInfo:
-    port = _find_free_port(host)
-    cmd = [
-        sys.executable,
-        str(ROOT / "tools" / "mock-llm-server.py"),
-        "--port",
-        str(port),
-        "--script",
-        str(script_path),
-    ]
-    if after_429 >= 0:
-        cmd.extend(["--429-after", str(after_429)])
-    if after_500 >= 0:
-        cmd.extend(["--500-after", str(after_500)])
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        bufsize=1,
-        text=True,
-    )
-
-    # Poll health check until the server is ready.
-    health_deadline = time.time() + 10.0
-    while time.time() < health_deadline:
-        if proc.poll() is not None:
-            stderr = proc.stderr.read() if proc.stderr else ""
-            raise RuntimeError(
-                f"Mock LLM server exited early (code {proc.returncode}). stderr: {stderr}"
-            )
-        try:
-            req = urllib.request.Request(f"http://{host}:{port}/v1/models", method="GET")
-            with urllib.request.urlopen(req, timeout=1.0) as resp:
-                if resp.status == 200:
-                    return MockServerInfo(proc, port)
-        except Exception:
-            pass
-        time.sleep(0.1)
-
-    proc.terminate()
-    try:
-        proc.wait(timeout=5.0)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
-    raise RuntimeError("Mock LLM server failed health check after startup.")
+    mock = importlib.import_module("mock-llm-server")
+    script = json.loads(script_path.read_text(encoding="utf-8"))
+    # Each server owns its counter and settings, even when tests run concurrently.
+    handler = type("ParityMockHandler", (mock.MockLLMHandler,), {
+        "script": script,
+        "turns": mock._parse_script_into_turns(script),
+        "request_count": 0,
+        "request_lock": threading.Lock(),
+        "error_counts": {},
+        "after_429": after_429,
+        "after_500": after_500,
+    })
+    server = socketserver.ThreadingTCPServer((host, 0), handler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, name="parity-mock", daemon=True)
+    thread.start()
+    return MockServerInfo(server, thread)
 
 
 def stop_mock_server(info: MockServerInfo) -> None:
-    info.proc.terminate()
-    try:
-        info.proc.wait(timeout=5.0)
-    except subprocess.TimeoutExpired:
-        info.proc.kill()
-        info.proc.wait()
-    # Drain stdout/stderr so the OS buffers get closed (prevents BufferedReader leak).
-    if info.proc.stdout:
-        try:
-            info.proc.stdout.read()
-        except Exception:
-            pass
-    if info.proc.stderr:
-        try:
-            info.proc.stderr.read()
-        except Exception:
-            pass
+    info.server.shutdown()
+    info.server.server_close()
+    info.thread.join(timeout=5.0)
+    if info.thread.is_alive():
+        raise RuntimeError("Mock provider did not stop within 5s")
 
 
 def set_mockllm_port_env(port: int) -> str | None:
@@ -219,29 +173,11 @@ def restore_mockllm_port_env(previous: str | None) -> None:
         os.environ["MOCKLLM_PORT"] = previous
 
 
-def _post_json(url: str, payload: dict[str, Any], timeout: float = 30.0, auth_token: str | None = None, workspace_dir: str | None = None) -> Any:
-    headers = {"Content-Type": "application/json"}
-    if auth_token:
-        import base64
-        encoded = base64.b64encode(f"opencode:{auth_token}".encode("utf-8")).decode("utf-8")
-        headers["Authorization"] = f"Basic {encoded}"
-    if workspace_dir:
-        headers["x-opencode-directory"] = workspace_dir
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        body = resp.read().decode("utf-8")
-        return json.loads(body) if body else None
-
-
 def run_reference(prompt: str, model: str, agent: str, timeout: float) -> list[dict[str, Any]]:
     cmd = [
         "opencode",
         "run",
+        "--standalone",
         "--format",
         "json",
         "--agent",
@@ -252,9 +188,26 @@ def run_reference(prompt: str, model: str, agent: str, timeout: float) -> list[d
     ]
     env = os.environ.copy()
     env["_CODECOME_INSIDE_HARNESS"] = "1"
-    result = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=timeout, env=env)
+    # Own the private server's process group as well as the CLI process. A
+    # timed-out reference must not leave a model retry running in the background.
+    proc = subprocess.Popen(
+        cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, env=env, start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        os.killpg(proc.pid, signal.SIGKILL)
+        stdout, stderr = proc.communicate(timeout=5.0)
+        raise RuntimeError(
+            f"opencode run timed out after {timeout}s\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        ) from exc
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"opencode run exited with code {proc.returncode}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        )
     events: list[dict[str, Any]] = []
-    for line in result.stdout.splitlines():
+    for line in stdout.splitlines():
         line = line.strip()
         if not line:
             continue
@@ -262,20 +215,12 @@ def run_reference(prompt: str, model: str, agent: str, timeout: float) -> list[d
             events.append(json.loads(line))
         except json.JSONDecodeError:
             continue
+    if not events:
+        raise RuntimeError(f"opencode run produced no JSON events\nstderr:\n{stderr}")
     return events
 
 
-def _create_model_payload(model: str, *, create: bool) -> dict[str, str]:
-    parts = model.split("/", 1)
-    if len(parts) == 2:
-        if create:
-            return {"providerID": parts[0], "id": parts[1]}
-        return {"providerID": parts[0], "modelID": parts[1]}
-    key = "id" if create else "modelID"
-    return {key: model}
-
-
-def run_serve(prompt: str, model: str, agent: str, timeout: float) -> list[dict[str, Any]]:
+def run_serve(prompt: str, model: str, agent: str, timeout: float, *, evidence: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     runner = ServerRunner()
     info = runner.start(hostname="127.0.0.1", log_level="WARN")
     base_url = info.base_url
@@ -286,55 +231,66 @@ def run_serve(prompt: str, model: str, agent: str, timeout: float) -> list[dict[
         collected.append(event)
 
     try:
-        created = _post_json(
-            f"{base_url}/session",
-            {
-                "title": "MockLLM parity test",
-                "agent": agent,
-                "model": _create_model_payload(model, create=True),
-            },
-            timeout=10.0,
-            auth_token=info.password,
-            workspace_dir=str(ROOT),
+        # Use the production V2 boundary: create unwraps {data: Session.Info}
+        # and prompt validates the inbox acknowledgement, not an assistant reply.
+        session_id = create_session(
+            base_url, "mock-parity", agent, model, info.password, str(ROOT),
         )
-        session_id = str(created.get("id", ""))
-        if not session_id:
-            raise RuntimeError("session.create returned empty id")
 
         loop = PhaseEventLoop(base_url, session_id, None, "1", "recon", auth_token=info.password, workspace_dir=str(ROOT))
 
-        # Start event consumer BEFORE sending prompt to avoid losing early SSE events.
-        import threading
-
+        # Subscribe before sending: the native V2 stream is volatile.
         event_result_box: dict[str, Any] = {}
+
+        raw_events: list[dict[str, Any]] = []
 
         def _consume() -> None:
             try:
-                event_result_box["result"] = loop.run(collect_render)
+                event_result_box["result"] = loop.run(collect_render, record_raw_event_fn=raw_events.append)
             except Exception as exc:
                 event_result_box["error"] = exc
 
         consumer = threading.Thread(target=_consume, name=f"parity-events-{session_id}", daemon=True)
         consumer.start()
 
-        body = {
-            "parts": [{"type": "text", "text": prompt}],
-            "agent": agent,
-            "model": _create_model_payload(model, create=False),
-        }
-        _post_json(
-            f"{base_url}/session/{session_id}/prompt_async",
-            body,
-            timeout=timeout,
-            auth_token=info.password,
-            workspace_dir=str(ROOT),
-        )
-
-        consumer.join()
+        loop.wait_until_ready(timeout=min(timeout, 10.0))
         if "error" in event_result_box:
             raise event_result_box["error"]
+        send_prompt_to_session(
+            base_url, session_id, prompt, agent, model, None,
+            info.password, str(ROOT),
+        )
+
+        consumer.join(timeout=timeout)
+        if consumer.is_alive():
+            raise RuntimeError(f"opencode serve execution timed out after {timeout}s")
+        if "error" in event_result_box:
+            raise event_result_box["error"]
+        result = event_result_box.get("result")
+        if result is None or result.session_stalled:
+            raise RuntimeError("opencode serve did not complete an execution")
+        if not collected:
+            raise RuntimeError("opencode serve produced no normalized events")
+        if evidence is not None:
+            evidence["permission_requests"] = [
+                e for e in raw_events if e.get("type") == "permission.asked"
+            ]
+            # Set by production PhaseEventLoop only after the HTTP reject reply
+            # succeeds; failures propagate out of run rather than claiming denial.
+            evidence["permission_rejection"] = getattr(result, "last_permission_error", None)
+            evidence["execution_terminal"] = [
+                e["type"] for e in raw_events if e.get("type") in {
+                    "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted",
+                }
+            ]
+            evidence["last_finish_reason"] = getattr(result, "last_finish_reason", None)
+            evidence["session_stalled"] = result.session_stalled
     finally:
+        if "loop" in locals():
+            loop.stop()
         runner.stop()
+        if "consumer" in locals():
+            consumer.join(timeout=5.0)
 
     return collected
 
@@ -356,12 +312,14 @@ def normalize_event(ev: dict[str, Any]) -> dict[str, Any] | None:
         out.pop("timestamp", None)
         return out
 
-    # Normalize session.status to a flat structure for comparison.
-    # Both paths emit the same session.status event structure when
-    # _CODECOME_INSIDE_HARNESS=1 is set (status-forwarder plugin active).
+    # Normalize adapter status notifications to a flat comparison structure.
     if ev_type == "session.status":
         props = out.pop("properties", {})
         status = props.get("status", {})
+        # Native V2 CLI JSON omits execution lifecycle notifications. Keep
+        # retry diagnostics, but do not require serve-only busy/idle events.
+        if status.get("type") in {"busy", "idle"}:
+            return None
         out["status_type"] = status.get("type")
         out["status_attempt"] = status.get("attempt")
         out["status_message"] = status.get("message")
@@ -377,20 +335,71 @@ def normalize_event(ev: dict[str, Any]) -> dict[str, Any] | None:
     part = out.get("part")
     if isinstance(part, dict):
         part = dict(part)
+        if ev_type == "tool_use":
+            state = part.get("state", {})
+            call_id = (state.get("id") if isinstance(state, dict) else None) or part.get("callID")
+            if not call_id and "partID" in part:
+                call_id = part.get("id")  # V2 CLI uses id=tool call, partID=part
+            if call_id:
+                part["callID"] = call_id
+        part.pop("partID", None)
         part.pop("time", None)
         part.pop("id", None)
         part.pop("messageID", None)
         part.pop("sessionID", None)
         part.pop("snapshot", None)  # volatile git HEAD
+        part.pop("assistantMessageID", None)
+        part.pop("native", None)  # adapter-only metadata, not CLI JSON
+        if ev_type == "step_start":
+            # V2 native step.start includes selection/timing, while CLI JSON
+            # emits a synthetic step-start part without those fields.
+            part = {"type": "step-start"}
+        elif ev_type == "step_finish":
+            part["type"] = "step-finish"
+            part.pop("finish", None)
+            part.pop("rawFinish", None)
+            part.pop("files", None)  # native summary; tool effects remain compared
         # Truncate large tool output/preview to avoid spurious diff noise
         if ev_type == "tool_use":
             state = part.get("state")
             if isinstance(state, dict):
                 state = dict(state)
+                for key in ("id", "sessionID", "assistantMessageID", "title"):
+                    state.pop(key, None)
+                metadata = state.get("metadata", {})
+                if isinstance(metadata, dict):
+                    # CLI wraps native content/metadata alongside provider details;
+                    # the adapter exposes native fields directly on the state.
+                    content = state.pop("content", metadata.get("content"))
+                    if isinstance(content, list):
+                        state["output"] = "\n".join(
+                            c["text"] for c in content if isinstance(c, dict) and isinstance(c.get("text"), str)
+                        )
+                    executed = state.get("executed")
+                    if executed is None:
+                        executed = metadata.get("providerResult", {}).get("executed")
+                    if executed is not None:
+                        state["executed"] = executed
+                    metadata = dict(metadata.get("metadata", metadata))
+                    for key in ("content", "providerCall", "providerResult", "rawInput"):
+                        metadata.pop(key, None)
+                    if metadata:
+                        state["metadata"] = metadata
+                    else:
+                        state.pop("metadata", None)
+                if state.get("status") == "error" and state.get("output") == "":
+                    state.pop("output")
+                # Clients supply different feedback for the same reject decision.
+                # Match only the two observed messages, never arbitrary tool errors.
+                if state.get("error") in {
+                    "This non-interactive run cannot ask the user for permission, so the request was rejected. Continue without this action.",
+                    "Auto-rejected by CodeCome configuration",
+                }:
+                    state["error"] = "Permission rejected"
                 for key in ("output", "error"):
                     val = state.get(key)
                     if isinstance(val, str) and len(val) > 200:
-                        state[key] = f"<truncated len={len(val)}>"
+                        state[key] = f"<truncated len={len(val)} sha256={hashlib.sha256(val.encode()).hexdigest()}>"
                 metadata = state.get("metadata")
                 if isinstance(metadata, dict):
                     metadata = dict(metadata)
@@ -398,7 +407,7 @@ def normalize_event(ev: dict[str, Any]) -> dict[str, Any] | None:
                     for key in ("preview", "output"):
                         val = metadata.get(key)
                         if isinstance(val, str) and len(val) > 200:
-                            metadata[key] = f"<truncated len={len(val)}>"
+                            metadata[key] = f"<truncated len={len(val)} sha256={hashlib.sha256(val.encode()).hexdigest()}>"
                     state["metadata"] = metadata
                 # Remove execution timing from tool state
                 state.pop("time", None)
@@ -412,6 +421,8 @@ def compare_events(
 ) -> tuple[bool, str]:
     run_norm = [e for e in map(normalize_event, run_events) if e is not None]
     serve_norm = [e for e in map(normalize_event, serve_events) if e is not None]
+    if not run_norm or not serve_norm:
+        return False, "Cannot establish parity without substantive events from both executions"
 
     run_sorted = _sort_events_by_step(run_norm)
     serve_sorted = _sort_events_by_step(serve_norm)
@@ -434,7 +445,7 @@ def compare_events(
     return False, "\n".join(diff)
 
 
-_OPENCODE_VERSION_WARNING_THRESHOLD = (1, 15, 10)
+_TESTED_OPENCODE_VERSION = (2, 5, 1)
 
 
 def _get_opencode_version() -> tuple[int, int, int] | None:
@@ -458,13 +469,9 @@ def _warn_if_affected_version() -> None:
     version = _get_opencode_version()
     if version is None:
         return
-    if version >= _OPENCODE_VERSION_WARNING_THRESHOLD:
+    if version != _TESTED_OPENCODE_VERSION:
         print(
-            f"WARNING: opencode serve {version[0]}.{version[1]}.{version[2]} has a known timing-related bug\n"
-            "       on Python 3.12 where bash tool output may be reported as '(no output)' in\n"
-            "       serve mode due to session.idle being emitted before tool results are fully\n"
-            "       persisted. This can cause flaky parity test failures. Consider pinning to\n"
-            "       opencode 1.15.7 or earlier in your CI workflow.\n",
+            f"WARNING: mock parity is tested with OpenCode 2.5.1, not {'.'.join(map(str, version))}.",
             file=sys.stderr,
         )
 
@@ -531,7 +538,28 @@ def main() -> int:
         for f in ROOT.glob("tmp/parity-*.txt"):
             f.unlink(missing_ok=True)
 
-        serve_events = run_serve(args.prompt, args.model, args.agent, args.timeout)
+        # Injection thresholds are per execution, not shared across reference
+        # and serve. Reset the provider rather than comparing different histories.
+        stop_mock_server(mock_info)
+        mock_info = None
+        mock_info = start_mock_server(
+            args.script, after_429=args.__dict__.get("429_after", -1),
+            after_500=args.__dict__.get("500_after", -1),
+        )
+        set_mockllm_port_env(mock_info.port)
+        serve_evidence: dict[str, Any] = {}
+        serve_events = run_serve(args.prompt, args.model, args.agent, args.timeout, evidence=serve_evidence)
+        _write_json(out_dir / "serve-evidence.json", serve_evidence)
+    except Exception as exc:
+        diagnostic = str(exc)
+        if mock_info is not None:
+            handler = mock_info.server.RequestHandlerClass
+            stats = {"requests": handler.request_count, "http_errors": handler.error_counts}
+            _write_json(out_dir / "provider.json", stats)
+            diagnostic += f"\nLocal mock provider: {json.dumps(stats, sort_keys=True)}"
+        (out_dir / "error.txt").write_text(diagnostic + "\n", encoding="utf-8")
+        print(f"Parity FAILED: {diagnostic}", file=sys.stderr)
+        return 1
     finally:
         # --- Restore process state ----------------------------------------
         if mock_info is not None:
